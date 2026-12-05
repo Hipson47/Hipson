@@ -163,6 +163,35 @@
         "type": "string",
         "pattern": "\\S"
       }
+    },
+    "lesson": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "scope",
+        "approval"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": [
+            "edge-cases"
+          ]
+        },
+        "scope": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          }
+        },
+        "approval": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
     }
   }
 }

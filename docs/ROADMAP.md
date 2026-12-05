@@ -29,6 +29,8 @@ Details for each are in the release notes ([1.4](release-1.4.md), [1.5](release-
 
 ## Next
 
+The detailed plan for 1.8.2, 1.9 and an outline of 2.0 is in [plan-1.9.md](plan-1.9.md).
+
 - **Known 1.8 limitations** ([release-1.8.md](release-1.8.md#known-limitations)): ledger writers fingerprint the
   project while holding the write lock, so a slow filesystem can make other writers time out; Git-ignored and
   excluded paths are neither observed as findings nor fingerprinted.

@@ -728,6 +728,9 @@ coordination guarantee between cooperating processes, not a security boundary. T
 `task run` has (process containment, `--env minimal`, redaction); observation and claims detect, they do
 not sandbox.
 
+**Lesson (pilot, off by default).** An optional `lesson` in the spec adds one fixed instruction to matching builder
+briefs; see [LESSON_PILOT.md](LESSON_PILOT.md).
+
 **Protected paths.** Before each build the flow saves the content identity (content and executable bit, links
 by target) of the paths the declared checks name that lie outside the builder's write scope (an existing project
 path given as a check argument, e.g. `tests/acceptance.py`; `ruff check src` or `py_compile` of the file being

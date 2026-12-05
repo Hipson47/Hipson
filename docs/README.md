@@ -30,6 +30,9 @@ before running examples.
 
 - [Task ledger](TASK_LEDGER.md) — lead/worker flow, CLI/MCP contracts, path claims, and orphan recovery; for leads and wrapper authors.
 - [Flow evaluation](FLOW_EVAL.md) — lead procedures compared under fixed worker behaviours with a hidden oracle; for flow maintainers.
+- [Plan 1.9](plan-1.9.md) — proposal: 1.8.2, 1.9 (Hipson checks and improves itself) and a 2.0 outline; for the owner and maintainers.
+- [Learning loops](LEARNING_LOOPS.md) — proposal: learn from work mistakes and turn tool friction into a backlog; for the owner and maintainers.
+- [Lesson pilot](LESSON_PILOT.md) — opt-in: learn one builder instruction from reviewed tasks and test it offline; for leads and flow maintainers.
 - [Agent UX baseline](evals/AGENT_UX.md) — how the compact-read and resume measurements are taken, with the owner decision; for contributors measuring agent-facing output.
 - [Agent e2e harness](AGENT_E2E.md) — local natural-language agent missions, deterministic oracles, and friction reports; for CLI and agent workflow maintainers.
 - [AI quality layer](AI_QUALITY_LAYER.md) — advisory review, evidence locking/redaction, chain verification, and audit reads; for reviewers and evidence consumers.

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Lesson pilot (off by default).** A flow spec may carry an approved `lesson` that adds one fixed line to matching
+  builder briefs. `scripts/lesson_pilot.py` runs the learning loop offline; see [docs/LESSON_PILOT.md](docs/LESSON_PILOT.md).
+
 ## 1.8.1 - 2026-11-23
 
 A stabilization release from the first real project built with 1.8.0 and an overnight hardening run.
