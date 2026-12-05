@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Scripted worker for scripts/lesson_pilot.py: lesson-worker ROLE PROFILE NAME SEPARATOR RULE.
+
+The task is to split text on SEPARATOR; RULE says whether surrounding whitespace is trimmed or kept. A builder's
+first attempt splits only. PROFILE is its reaction to a lesson in its brief: `follows` checks the rule, `overreaches`
+always trims, `ignores` changes nothing. The reviewer only notices missing trimming. Not a model: it shows what the
+pilot does with each reaction, never how a real agent reacts.
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+role, profile, name, separator, rule = sys.argv[1:]
+source = Path(f"src/parser/{name}.py")
+report = {"status": "completed", "summary": f"{role} {name}", "files_changed": [], "commands": [], "findings": [],
+          "risks": []}
+if role == "builder":
+    taught = "\nLesson (edge-cases): " in Path(os.environ["HIPSON_FLOW_BRIEF"]).read_text(encoding="utf-8")
+    trim = rule == "trim" and (os.environ["HIPSON_FLOW_STAGE"] == "repair" or (taught and profile == "follows"))
+    trim = trim or (taught and profile == "overreaches")
+    part = "part.strip()" if trim else "part"
+    source.write_text(f"def {name}(text):\n    return tuple({part} for part in text.split({separator!r}))\n",
+                      encoding="utf-8")
+    report["files_changed"].append({"path": str(source), "change": "implemented"})
+elif rule == "trim" and "strip" not in source.read_text(encoding="utf-8"):
+    report["findings"].append({"severity": "major", "title": "Parts keep surrounding whitespace",
+                               "detail": f"{name} must trim each part.", "location": f"{source}:2"})
+Path(os.environ["HIPSON_FLOW_RESULT"]).write_text(json.dumps(report) + "\n", encoding="utf-8")

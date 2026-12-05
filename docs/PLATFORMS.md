@@ -48,6 +48,7 @@ and paths, so Hipson never runs it as a Windows worker and never translates a Wi
 | --- | --- | --- |
 | `scripts/agent_e2e.py` (agent e2e harness) | `prctl` subreaper, `/proc` zombie inspection, `fcntl`, Linux process groups | none yet; the clean-wheel smoke covers the user-facing lifecycle on every OS |
 | `scripts/flow_compare.py` (offline and `--live`) | builds fixtures with the e2e harness | none yet |
+| `scripts/lesson_pilot.py` (except `--propose`) | builds fixtures with the e2e harness | none yet |
 | `scripts/native_probe.py` Claude hook probe | the probe's hook uses descriptor-relative no-follow opens | the Codex and Antigravity probes run on Windows |
 | Mutation gates | CI runs them on Linux 3.12 only | not needed per OS: they test pure ledger logic |
 
