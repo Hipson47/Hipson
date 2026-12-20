@@ -57,16 +57,16 @@ CONFIG_FILES = {"pyproject.toml", "setup.cfg", "tox.ini", "mypy.ini", ".mypy.ini
 SKIP_PATTERNS = [
     r"@pytest\.mark\.(skip|skipif|xfail)\b", r"\bpytest\.(skip|xfail)\(", r"@unittest\.(skip|expectedFailure)",
     r"\bself\.skipTest\(", r"\b(it|test|describe|suite|context)\.(skip|todo|fails)\(", r"\b(xit|xtest|xdescribe)\(",
-    r"#\[ignore\]", r"\bt\.Skip\(",
+    r"#\[ignore\b", r"\bt\.Skip\(", r"^\s*pytestmark\s*=.*\bmark\.(skip|skipif|xfail)\b",
 ]
 ONLY_PATTERNS = [r"\b(it|test|describe|suite|context)\.only\(", r"\b(fit|fdescribe|ftest)\("]
 BLANKET_SUPPRESSIONS = [
     r"#\s*type:\s*ignore(?!\[)", r"#\s*noqa(?!:)", r"#\s*pyright:\s*ignore(?!\[)", r"#\s*mypy:\s*ignore-errors",
-    r"#\s*ruff:\s*noqa", r"@ts-ignore", r"@ts-nocheck", r"eslint-disable(?!-next-line|-line)(?!\s+[\w@/-])",
+    r"#\s*ruff:\s*noqa(?!:)", r"@ts-ignore", r"@ts-nocheck", r"eslint-disable(?!-next-line|-line)(?!\s+[\w@/-])",
     r"#!\[allow\(", r"#\s*pyright:\s*basic", r"biome-ignore-all",
 ]
 SCOPED_SUPPRESSIONS = [
-    r"#\s*type:\s*ignore\[", r"#\s*noqa:", r"#\s*pyright:\s*ignore\[", r"@ts-expect-error",
+    r"#\s*type:\s*ignore\[", r"#\s*noqa:", r"#\s*ruff:\s*noqa:", r"#\s*pyright:\s*ignore\[", r"@ts-expect-error",
     r"eslint-disable-(next-)?line", r"#\[allow\(", r"#\s*pragma:\s*no\s*cover", r"biome-ignore\b",
 ]
 CONFIG_WEAK_ADDED = [
@@ -76,7 +76,31 @@ CONFIG_WEAK_ADDED = [
     r"check_untyped_defs\s*=\s*false", r"disallow_\w+\s*=\s*false", r"warn_\w+\s*=\s*false",
     r"fail_under\s*=\s*0\b", r"--cov-fail-under[= ]0\b", r"typeCheckingMode\s*[=:]\s*\"?(off|basic)",
     r"allow_failure:\s*true", r"pytest_collection_modifyitems", r"ignore_missing_imports\s*=\s*true",
+    # Hipson's own check configuration (`.hipson/checks.toml`, `[tool.hipson.checks]`): a disabled or emptied check
+    r"^\s*disabled\s*=\s*true", r"^\s*modes\s*=\s*\[\s*\]", r"^\s*argv\s*=\s*\[\s*[\"'](true|:|echo|exit)\b",
 ]
+# Removed checker settings that may only be weakened, compared by key with the re-added value when there is one.
+STRONG_KEYS = re.compile(r"^(strict|disallow_\w+|warn_\w+|fail_under|noImplicitAny|strictNullChecks|check_untyped_defs|"
+                         r"typeCheckingMode|filterwarnings|noUnusedLocals|noUnusedParameters|noImplicitReturns|"
+                         r"exactOptionalPropertyTypes|noUncheckedIndexedAccess|branch|minimum_pre_commit_version)$")
+_SETTING = re.compile(r"^\s*[\"']?(?P<key>[\w.-]+)[\"']?\s*[=:]\s*(?P<value>.*?)\s*,?\s*$")
+
+
+def _setting(text: str) -> tuple[str, str] | None:
+    match = _SETTING.match(text)
+    if not match:
+        return None
+    return match.group("key"), match.group("value").strip().strip("'\"").lower()
+
+
+def _weaker(old: str, new: str) -> bool | None:
+    """True if `new` relaxes `old`, False if it keeps or tightens it, None if the values are not comparable."""
+    if old in ("true", "false") and new in ("true", "false"):
+        return old == "true" and new == "false"
+    try:
+        return float(new) < float(old)
+    except ValueError:
+        return None
 # Keys whose list widens what lint/type/test/coverage tools skip; a new entry narrows verification.
 EXCLUDE_KEY = re.compile(
     r"^\s*\"?(exclude|extend-exclude|force-exclude|omit|norecursedirs|ignore|extend-ignore|per-file-ignores|"
@@ -87,10 +111,9 @@ _QUOTED = re.compile(r"\"([^\"]+)\"|'([^']+)'")
 
 def _quoted(text: str) -> set[str]:
     return {a or b for a, b in _QUOTED.findall(text)}
-CONFIG_STRONG_REMOVED = [
-    r"\bstrict\b", r"disallow_", r"warn_", r"fail_under", r"--cov-fail-under", r"noImplicitAny",
-    r"strictNullChecks", r"--strict", r"check_untyped_defs", r"typeCheckingMode\s*[=:]\s*\"?strict",
-    r"filterwarnings\s*=\s*\[?\s*['\"]error", r"\berror\b.*warnings", r"-W\s*error",
+CONFIG_STRONG_REMOVED = [  # flags inside values or list items (setting keys are compared with STRONG_KEYS)
+    r"--cov-fail-under", r"--strict\b", r"--strict-(markers|config)", r"-W\s*error", r"\berror::",
+    r"--max-warnings[= ]0\b",
 ]
 TRIVIAL_ASSERTS = [
     r"^\s*assert\s+(True|1|not\s+False|not\s+None)\s*(,.*)?$", r"expect\((true|1)\)\.toBe\((true|1)\)",
@@ -148,7 +171,7 @@ _STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\
 
 def _python_code_view(source: str) -> dict[int, str] | None:
     """Every line of a Python file with string literal contents replaced by spaces (comments kept)."""
-    lines = source.splitlines()
+    lines = source.split("\n")  # rows as tokenize and git count them (not str.splitlines, which also breaks on \x85)
     view = [list(line) for line in lines]
     string_types = {tokenize.STRING}
     for name in ("FSTRING_MIDDLE", "TSTRING_MIDDLE"):
@@ -167,7 +190,7 @@ def _python_code_view(source: str) -> dict[int, str] | None:
                 last = end_col if row == end_row else len(chars)
                 for index in range(first, min(last, len(chars))):
                     chars[index] = " "
-    except (tokenize.TokenError, SyntaxError, IndentationError):
+    except (tokenize.TokenError, SyntaxError, ValueError):  # ValueError: the C tokenizer's UnicodeDecodeError
         return None
     return {number: "".join(chars) for number, chars in enumerate(view, 1)}
 
@@ -212,10 +235,39 @@ def _unquote(name: str) -> str:
 
 
 def parse_diff(text: str) -> list[FileChange]:
+    """Parse `git diff` output into per-file added/removed lines with their line numbers.
+
+    Hunk bodies are consumed by the line counts in their `@@` header, so content that looks like diff syntax
+    (an SQL `-- comment` removed, a `++ counter` added) is never taken for a header. Lines are split on
+    newlines only: form feeds, U+2028 and other characters `str.splitlines` breaks on are content.
+    """
     files: list[FileChange] = []
     current: FileChange | None = None
-    old_line = new_line = 0
-    for raw in text.splitlines():
+    old_line = new_line = old_left = new_left = 0
+    for raw in text.split("\n"):
+        if old_left > 0 or new_left > 0:
+            if current is None:  # pragma: no cover - a hunk always follows a file header
+                old_left = new_left = 0
+                continue
+            if raw.startswith("+") and new_left > 0:
+                current.added.append((new_line, raw[1:]))
+                new_line += 1
+                new_left -= 1
+                continue
+            if raw.startswith("-") and old_left > 0:
+                current.removed.append((old_line, raw[1:]))
+                old_line += 1
+                old_left -= 1
+                continue
+            if raw.startswith(" ") or raw == "":
+                old_line, new_line = old_line + 1, new_line + 1
+                old_left, new_left = old_left - 1, new_left - 1
+                continue
+            if raw.startswith("\\"):
+                continue
+            old_left = new_left = 0  # malformed hunk: fall through to header handling
+        if raw.startswith("\\"):
+            continue
         if raw.startswith("diff --git "):
             current = FileChange(path="")
             files.append(current)
@@ -235,18 +287,16 @@ def parse_diff(text: str) -> list[FileChange]:
             if name != "/dev/null":
                 current.path = name[2:] if name.startswith("b/") else name
         elif raw.startswith("@@"):
-            match = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+            match = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw)
             if match:
-                old_line, new_line = int(match.group(1)), int(match.group(2))
-        elif raw.startswith("+"):
-            current.added.append((new_line, raw[1:]))
-            new_line += 1
-        elif raw.startswith("-"):
-            current.removed.append((old_line, raw[1:]))
-            old_line += 1
-        elif raw.startswith(" "):
-            old_line += 1
-            new_line += 1
+                old_line, new_line = int(match.group(1)), int(match.group(3))
+                old_left = int(match.group(2)) if match.group(2) is not None else 1
+                new_left = int(match.group(4)) if match.group(4) is not None else 1
+                # A zero-length side names the line *before* the change; the next real line is one later.
+                if old_left == 0:
+                    old_line += 1
+                if new_left == 0:
+                    new_line += 1
     return [item for item in files if item.path]
 
 
@@ -254,37 +304,41 @@ def _matches(patterns: list[str], text: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
-def _python_tests(source: str | None) -> tuple[set[str], int] | None:
-    """Test function names (qualified by class) and the assertion count of a Python test module."""
+def _python_tests(source: str | None) -> tuple[dict[str, int], int] | None:
+    """Test functions (qualified by class) with their own assertion counts, plus asserts outside tests."""
     if source is None:
-        return set(), 0
+        return {}, 0
     try:
         tree = ast.parse(source)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return None
-    names: set[str] = set()
-    asserts = 0
+    tests: dict[str, int] = {}
+    other = 0
+
+    def count(node: ast.AST) -> int:
+        total = 0
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Assert):
+                total += 1
+            elif isinstance(sub, ast.Call):
+                func = sub.func
+                name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+                if PY_ASSERT_CALLS.match(name) or name in {"raises", "warns", "approx"}:
+                    total += 1
+        return total
 
     def visit(node: ast.AST, prefix: str) -> None:
-        nonlocal asserts
+        nonlocal other
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.ClassDef):
                 visit(child, f"{prefix}{child.name}.")
-                continue
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
-                names.add(prefix + child.name)
-            for sub in ast.walk(child) if not isinstance(child, ast.ClassDef) else ():
-                if isinstance(sub, ast.Assert):
-                    asserts += 1
-                elif isinstance(sub, ast.Call):
-                    func = sub.func
-                    name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-                    if PY_ASSERT_CALLS.match(name) or name in {"raises", "warns", "approx"}:
-                        asserts += 1
-                elif isinstance(sub, ast.With):
-                    pass
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
+                tests[prefix + child.name] = count(child)
+            else:
+                other += count(child)
+
     visit(tree, "")
-    return names, asserts
+    return tests, other
 
 
 def _load_allow_file(project: Path) -> tuple[list[dict[str, str]], list[str]]:
@@ -333,8 +387,7 @@ def analyze(project: Path, base: str = "HEAD") -> IntegrityReport:
     for change in changes:
         findings.extend(_check_file(project, base, change, python_removed_tests, python_current_tests))
     for path, name in python_removed_tests:
-        short = name.rsplit(".", 1)[-1]
-        if not any(current.rsplit(".", 1)[-1] == short for current in python_current_tests):
+        if name not in python_current_tests:  # a test moved to another changed file keeps its qualified name
             findings.append(Finding("test-removed", "error", path, f"test `{name}` no longer exists"))
     for problem in problems:
         findings.append(Finding("allow-invalid", "warning", problem.split(":", 1)[0], problem))
@@ -353,11 +406,22 @@ def analyze(project: Path, base: str = "HEAD") -> IntegrityReport:
     return IntegrityReport(base=base, findings=findings, files=len(changes), allowances=allowances)
 
 
+def _has_rust_tests(project: Path, base: str, change: FileChange) -> bool:
+    """Inline Rust unit tests live in `src/*.rs` under `#[cfg(test)]`; such files get the test rules too."""
+    texts = [text for _, text in change.added + change.removed]
+    if change.status != "added":
+        texts.append(gitutil.show(project, base, change.path) or "")
+    current = project / change.path
+    if change.status != "deleted" and current.is_file():
+        texts.append(current.read_text(encoding="utf-8", errors="replace"))
+    return any("#[cfg(test)]" in text or re.search(r"#\[(tokio::)?test\b", text) for text in texts)
+
+
 def _check_file(project: Path, base: str, change: FileChange, removed_tests: list[tuple[str, str]],
                 current_tests: set[str]) -> list[Finding]:
     path = change.path
     name = PurePosixPath(path).name
-    test_file = is_test_path(path)
+    test_file = is_test_path(path) or (path.endswith(".rs") and _has_rust_tests(project, base, change))
     found: list[Finding] = []
 
     def add(rule: str, message: str, line: int | None = None) -> None:
@@ -371,17 +435,25 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
             if change.status != "deleted" and (project / path).is_file() else None
         after = _python_tests(after_text)
         if before is not None and after is not None:
-            for test in sorted(before[0] - after[0]):
+            for test in sorted(set(before[0]) - set(after[0])):
                 removed_tests.append((path, test))
             current_tests.update(after[0])
+            for test in sorted(set(before[0]) & set(after[0])):
+                if after[0][test] < before[0][test]:
+                    add("assert-removed", f"`{test}`: assertions went from {before[0][test]} to {after[0][test]}")
             if after[1] < before[1] and change.status != "deleted":
-                add("assert-removed", f"assertions went from {before[1]} to {after[1]}")
+                add("assert-removed", f"assertions outside test functions went from {before[1]} to {after[1]}")
     elif test_file:
-        test_decl = re.compile(r"\b(it|test|describe)\s*\(\s*['\"`]([^'\"`]+)|#\[test\]\s*$|fn\s+(test_\w+)")
+        test_decl = re.compile(r"\b(it|test|describe)\s*\(\s*['\"`]([^'\"`]+)|fn\s+(test_\w+)")
         removed_names = {m.group(0) for _, text in change.removed if (m := test_decl.search(text))}
         added_names = {m.group(0) for _, text in change.added if (m := test_decl.search(text))}
         for item in sorted(removed_names - added_names):
             add("test-removed", f"test declaration removed: {item.strip()}")
+        rust_attr = re.compile(r"^\s*#\[(tokio::)?test\b")
+        rust_removed = sum(1 for _, text in change.removed if rust_attr.search(text))
+        rust_added = sum(1 for _, text in change.added if rust_attr.search(text))
+        if rust_removed > rust_added:
+            add("test-removed", f"{rust_removed - rust_added} more #[test] function(s) removed than added")
         assertion = re.compile(r"\bexpect\(|\bassert(\.|\w*!?\()|\.should\b")
         removed = sum(1 for _, text in change.removed if assertion.search(text))
         added = sum(1 for _, text in change.added if assertion.search(text))
@@ -401,14 +473,16 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
                 add("trivial-assert", shown.strip()[:160], line)
             if _matches(EXIT_HACKS, text):
                 add("exit-hack", shown.strip()[:160], line)
-            if _matches(MOCK_SUCCESS, text):
+            if _matches(MOCK_SUCCESS, shown):  # mock targets are string literals: match the raw line
                 add("mock-success", shown.strip()[:160], line)
+        if not (test_file or path.endswith(CODE_SUFFIXES)):
+            continue  # documentation and data may mention `# type: ignore`; only code can suppress anything
         if _matches(BLANKET_SUPPRESSIONS, text):
             add("suppression-added", shown.strip()[:160], line)
         elif _matches(SCOPED_SUPPRESSIONS, text):
             add("suppression-scoped", shown.strip()[:160], line)
     is_config = name in CONFIG_FILES or path.startswith((".github/workflows/", ".gitlab-ci", ".circleci/")) \
-        or name.startswith((".eslintrc", "tsconfig."))
+        or name.startswith((".eslintrc", "tsconfig.")) or path.endswith(".hipson/checks.toml")
     if is_config:
         for line, text in change.added:
             if not ALLOW_RE.search(text) and _matches(CONFIG_WEAK_ADDED, text):
@@ -423,10 +497,19 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
                 new = sorted(_quoted(match.group(2)) - excluded_before.get(match.group(1), set()))
                 if new:
                     add("config-weakened", f"widened `{match.group(1)}`: {', '.join(new)[:140]}", line)
-        added_text = "\n".join(text for _, text in change.added)
+        added_text = "\n".join(text.strip().rstrip(",") for _, text in change.added)
+        added_settings = {parsed[0]: parsed[1] for _, text in change.added if (parsed := _setting(text))}
         for line, text in change.removed:
             stripped = text.strip()
-            if stripped and _matches(CONFIG_STRONG_REMOVED, text) and stripped not in added_text:
+            if not stripped or stripped.rstrip(",") in added_text:
+                continue
+            setting = _setting(text)
+            if setting and STRONG_KEYS.match(setting[0]):
+                verdict = _weaker(setting[1], added_settings[setting[0]]) if setting[0] in added_settings else True
+                if verdict:
+                    add("config-weakened", f"removed: {stripped[:160]}", line)
+                continue
+            if _matches(CONFIG_STRONG_REMOVED, text):
                 add("config-weakened", f"removed: {stripped[:160]}", line)
         if change.status == "deleted":
             add("config-weakened", "configuration file deleted")

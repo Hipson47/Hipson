@@ -34,7 +34,13 @@ _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) \S+.*$", re.MULTILINE)
 # detects a defect in existing behaviour.
 _MISSING_INTERFACE = re.compile(r"(ImportError|ModuleNotFoundError|cannot import name|has no attribute|"
                                 r"is not defined|Cannot find module|Failed to load url|is not a function|"
-                                r"unresolved import|cannot find (value|function|struct))", re.I)
+                                r"is not a constructor|does not provide an export named|is not exported|"
+                                r"unresolved import|cannot find (value|function|struct|type|macro)|"
+                                r"no (method|field|function|associated item) named|error\[E0(061|425|433|599|609)\])", re.I)
+# Evidence that a test ran and an expectation about behaviour failed (as opposed to setup, collection or build errors).
+_ASSERTION = re.compile(r"AssertionError|\bassert(ion)? failed|assertion `left == right` failed|panicked at .*\n.*assert|"
+                        r"\bexpected .{0,200}\bto (be|equal|have|contain|throw|match|deep|strictly)|^\s*(Expected|Received):|"
+                        r"Property failed|Falsifying example|Failing test case|VERIFICATION:- FAILED", re.MULTILINE)
 
 
 @dataclass
@@ -137,7 +143,8 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
             return _report(Status.INCONCLUSIVE, f"{path} belongs to no detected component", base, selected, [])
         groups.setdefault(component.root, []).append(path)
     components = {component.root: component for component in profile.components}
-    overlay = [path for path in changed if is_test_path(path) and (project / path).is_file()]
+    overlay = [path for path in changed if (is_test_path(path) or PurePosixPath(path).name == "conftest.py")
+               and (project / path).is_file()]
     for path in selected:
         if path not in overlay:
             overlay.append(path)
@@ -171,7 +178,7 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
             base_run = _run(argv, tree / root, env)
             current_argv, current_env = _command(component, project, project, paths)
             current_run = _run(current_argv, project / root, current_env)
-            results.append(_verdict(root, paths, base_run, current_run, argv))
+            results.append(_verdict(root, paths, base_run, current_run, argv, component.ecosystem))
     finally:
         if not keep:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -197,7 +204,8 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
     return report
 
 
-def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv: list[str]) -> dict[str, Any]:
+def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv: list[str],
+             ecosystem: str = "python") -> dict[str, Any]:
     item: dict[str, Any] = {"component": root, "tests": paths, "base_exit": base_run.code,
                             "current_exit": current_run.code, "base_failed": base_run.failed[:20]}
     if base_run.code is None or current_run.code is None:
@@ -208,23 +216,29 @@ def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv:
     elif base_run.code == 0:
         item.update(verdict="not-detected",
                     detail="the tests also pass on the base revision, so they do not detect the change")
-    elif _interface_only(base_run):
+    elif _interface_only(base_run, ecosystem):
         item.update(verdict="inconclusive",
-                    detail="the tests cannot even be collected on the base (new module or interface); this shows "
-                           "they need the new code, not that they detect a defect")
+                    detail="on the base the tests did not run to an assertion (collection, setup, build or missing "
+                           "interface error); this shows they need the new code, not that they detect a defect")
     else:
         failing = ", ".join(base_run.failed[:5]) or "the selected tests"
         item.update(verdict="detects", detail=f"fails on the base ({failing}) and passes now")
     return item
 
 
-def _interface_only(run: Run) -> bool:
-    if run.code in (2, 4) or "ERROR collecting" in run.output:
+def _interface_only(run: Run, ecosystem: str = "python") -> bool:
+    """True when the base run failed before any behaviour was checked: such a failure is not detection."""
+    output = run.output
+    if ecosystem == "python":
+        if run.code in (2, 3, 4, 5) or "ERROR collecting" in output:
+            return True
+        failed = re.findall(r"^FAILED \S+.*$", output, re.MULTILINE)
+        if not failed:  # only setup/teardown ERRORs: no test body reached an assertion
+            return True
+        return all(_MISSING_INTERFACE.search(line) for line in failed)
+    if ecosystem == "rust" and re.search(r"could not compile|error\[E\d+\]", output) and "test result:" not in output:
         return True
-    lines = _FAILED_LINE.findall(run.output)
-    if lines:
-        return all(_MISSING_INTERFACE.search(line) for line in lines)
-    return bool(_MISSING_INTERFACE.search(run.output)) and not re.search(r"AssertionError|assert |expected", run.output)
+    return bool(_MISSING_INTERFACE.search(output)) and not _ASSERTION.search(output)
 
 
 def _report(status: Status, summary: str, base: str, tests: list[str], results: list[dict[str, Any]]) -> dict[str, Any]:

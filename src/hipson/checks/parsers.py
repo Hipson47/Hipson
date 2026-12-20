@@ -34,8 +34,9 @@ def generic(code: int, output: str, tool: str) -> ParseResult:
 
 # ---------------------------------------------------------------- pytest (+ Hypothesis / Schemathesis)
 
-_PYTEST_SUMMARY = re.compile(r"^=*\s*(?P<body>(?:\d+ \w+(?:, )?)+)\s+in [\d.]+s", re.MULTILINE)
-_PYTEST_SHORT = re.compile(r"^(FAILED|ERROR) (?P<node>\S+?)(?: - (?P<msg>.*))?$", re.MULTILINE)
+_PYTEST_SUMMARY = re.compile(r"^=*\s*(?P<body>\d+ \w+(?: \w+)?(?:, \d+ \w+(?: \w+)?)*)\s+in [\d.]+s", re.MULTILINE)
+_PYTEST_SHORT = re.compile(r"^(FAILED|ERROR) (?P<node>\S+?(?:\[[^\]\n]*\])?)(?: - (?P<msg>.*))?$", re.MULTILINE)
+_SOME_PASSED = re.compile(r"\b[1-9]\d* (?:\w+ )?passed\b")
 _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)$", re.MULTILINE)
 
 
@@ -96,6 +97,8 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
     if code == 0:
         if "no tests ran" in output or not summary:
             return Status.INCONCLUSIVE, "pytest exited 0 but reported no test run", diagnostics
+        if not _SOME_PASSED.search(summary):
+            return Status.INCONCLUSIVE, f"no test passed ({summary})", diagnostics
         return Status.PASSED, summary, []
     if code == 5:
         return Status.INCONCLUSIVE, "no tests were collected for the selection", diagnostics
@@ -110,22 +113,23 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
 
 # ---------------------------------------------------------------- Python static tools
 
-_RUFF = re.compile(r"^(?P<path>[^:\n]+):(?P<line>\d+):(?P<col>\d+): (?P<code>[A-Z]+\d+) (?P<msg>.+)$", re.MULTILINE)
+_RUFF = re.compile(r"^(?P<path>(?:[A-Za-z]:)?[^:\n]+):(?P<line>\d+):(?P<col>\d+): (?P<code>[A-Z]+\d+|[A-Za-z][\w-]*:) "
+                   r"(?P<msg>.+)$", re.MULTILINE)
 
 
 def ruff(code: int, output: str, tool: str = "ruff") -> ParseResult:
     diagnostics = [Diagnostic(tool="ruff", path=m.group("path"), line=int(m.group("line")), column=int(m.group("col")),
-                              code=m.group("code"), message=m.group("msg")) for m in _RUFF.finditer(output)]
+                              code=m.group("code").rstrip(":"), message=m.group("msg")) for m in _RUFF.finditer(output)]
     if code == 0:
         return Status.PASSED, "no lint findings", []
-    if code == 1:
-        return Status.FAILED, f"{len(diagnostics)} lint finding(s)", diagnostics
     if _missing_module(output) == "ruff":
         return Status.UNAVAILABLE, "ruff is not installed", []
+    if code == 1:
+        return Status.FAILED, f"{len(diagnostics) or 'some'} lint finding(s)", diagnostics
     return Status.INCONCLUSIVE, f"ruff error (exit {code})", diagnostics
 
 
-_MYPY = re.compile(r"^(?P<path>[^:\n]+\.pyi?):(?P<line>\d+):(?:(?P<col>\d+):)? (?P<sev>error|note|warning): "
+_MYPY = re.compile(r"^(?P<path>(?:[A-Za-z]:)?[^:\n]+\.pyi?):(?P<line>\d+):(?:(?P<col>\d+):)? (?P<sev>error|note|warning): "
                    r"(?P<msg>.+?)(?:  \[(?P<code>[\w-]+)\])?$", re.MULTILINE)
 
 
@@ -135,19 +139,19 @@ def mypy(code: int, output: str, tool: str = "mypy") -> ParseResult:
                               severity=m.group("sev")) for m in _MYPY.finditer(output) if m.group("sev") == "error"]
     if code == 0:
         return Status.PASSED, "no type errors", []
-    if code == 1:
-        found = re.search(r"Found (\d+) errors? in (\d+) files?", output)
-        return Status.FAILED, found.group(0) if found else f"{len(diagnostics)} type error(s)", diagnostics
     if _missing_module(output) == "mypy":
         return Status.UNAVAILABLE, "mypy is not installed", []
+    if code == 1:
+        found = re.search(r"Found (\d+) errors? in (\d+) files?", output)
+        return Status.FAILED, found.group(0) if found else f"{len(diagnostics) or 'some'} type error(s)", diagnostics
     return Status.INCONCLUSIVE, f"mypy crashed or was misconfigured (exit {code})", diagnostics
 
 
 def pyright(code: int, output: str, tool: str = "pyright") -> ParseResult:
     start = output.find("{")
     try:
-        data = json.loads(output[start:]) if start >= 0 else {}
-    except ValueError:
+        data = json.JSONDecoder().raw_decode(output[start:])[0] if start >= 0 else {}
+    except ValueError:  # trailing stderr notices are ignored by raw_decode; anything else is no result
         data = {}
     diagnostics = []
     for item in data.get("generalDiagnostics", []) if isinstance(data, dict) else []:
@@ -156,10 +160,12 @@ def pyright(code: int, output: str, tool: str = "pyright") -> ParseResult:
         position = (item.get("range") or {}).get("start") or {}
         diagnostics.append(Diagnostic(tool=tool, path=str(item.get("file", "")), line=int(position.get("line", -1)) + 1,
                                       column=int(position.get("character", -1)) + 1, code=str(item.get("rule", "")),
-                                      message=str(item.get("message", "")).splitlines()[0]))
+                                      message=(str(item.get("message", "")).splitlines() or [""])[0]))
     if code == 0 and data:
         return Status.PASSED, "no type errors", []
-    if code == 1:
+    if _missing_module(output) == "pyright" or re.search(r"command not found|could not determine executable", output):
+        return Status.UNAVAILABLE, f"{tool} is not installed", []
+    if code == 1 and data:
         return Status.FAILED, f"{len(diagnostics)} type error(s)", diagnostics
     return Status.INCONCLUSIVE, f"{tool} did not produce a result (exit {code})", diagnostics
 
@@ -184,8 +190,8 @@ def tsc(code: int, output: str, tool: str = "tsc") -> ParseResult:
     return Status.FAILED, f"type check failed (exit {code})", []
 
 
-_ESLINT_FILE = re.compile(r"^(/\S+|[A-Za-z]:\\\S+|\S+\.[cm]?[jt]sx?)$")
-_ESLINT_ROW = re.compile(r"^\s+(?P<line>\d+):(?P<col>\d+)\s+(?P<sev>error|warning)\s+(?P<msg>.+?)\s{2,}(?P<rule>\S+)$")
+_ESLINT_FILE = re.compile(r"^(?:[A-Za-z]:\\|/|\.{1,2}/)?\S.*\.(?:[cm]?[jt]sx?|vue|svelte|astro)$")
+_ESLINT_ROW = re.compile(r"^\s+(?P<line>\d+):(?P<col>\d+)\s+(?P<sev>error|warning)\s+(?P<msg>.+?)(?:\s{2,}(?P<rule>\S+))?$")
 
 
 def eslint(code: int, output: str, tool: str = "eslint") -> ParseResult:
@@ -199,14 +205,36 @@ def eslint(code: int, output: str, tool: str = "eslint") -> ParseResult:
         row = _ESLINT_ROW.match(line)
         if row and row.group("sev") == "error":
             diagnostics.append(Diagnostic(tool="eslint", path=current, line=int(row.group("line")),
-                                          column=int(row.group("col")), code=row.group("rule"), message=row.group("msg")))
+                                          column=int(row.group("col")), code=row.group("rule") or "",
+                                          message=row.group("msg")))
     if code == 0:
         return Status.PASSED, "no lint errors", []
-    return Status.FAILED, f"{len(diagnostics) or 'some'} lint error(s)", diagnostics
+    if code == 127 or re.search(r"command not found|Cannot find module 'eslint'|could not determine executable", output):
+        return Status.UNAVAILABLE, "eslint is not installed for this component", []
+    if code == 1 or diagnostics:
+        return Status.FAILED, f"{len(diagnostics) or 'some'} lint error(s)", diagnostics
+    return Status.INCONCLUSIVE, f"eslint crashed or is misconfigured (exit {code})", diagnostics
 
 
 _VITEST_FAIL = re.compile(r"^\s*(?:FAIL|×|✗|✕)\s+(?P<what>.+?)\s*$", re.MULTILINE)
 _JS_ASSERT = re.compile(r"^\s*(?P<msg>(?:AssertionError|Error|TypeError|RangeError|expect\().{0,300})$", re.MULTILINE)
+
+
+def _js_summary(output: str) -> str:
+    """The pass/fail line of vitest, jest, mocha, node:test/tap or ava, normalised to one line."""
+    tests = re.search(r"^\s*Tests:?\s+(?P<body>[^\n]*?\d+ (?:passed|failed|skipped|todo)[^\n]*)$", output, re.MULTILINE)
+    if tests:
+        return " ".join(tests.group("body").split())
+    tap = re.search(r"^# pass (\d+)\s*$", output, re.MULTILINE)
+    if tap:
+        failed = re.search(r"^# fail (\d+)\s*$", output, re.MULTILINE)
+        return f"{tap.group(1)} passed" + (f", {failed.group(1)} failed" if failed else "")
+    mocha = re.search(r"^\s*(\d+) passing\b.*$", output, re.MULTILINE)
+    if mocha:
+        failing = re.search(r"^\s*(\d+) failing\b", output, re.MULTILINE)
+        return f"{mocha.group(1)} passing" + (f", {failing.group(1)} failing" if failing else "")
+    ava = re.search(r"^\s*(\d+) tests? passed\b.*$", output, re.MULTILINE)
+    return f"{ava.group(1)} tests passed" if ava else ""
 
 
 def jsunit(code: int, output: str, tool: str = "tests") -> ParseResult:
@@ -229,12 +257,15 @@ def jsunit(code: int, output: str, tool: str = "tests") -> ParseResult:
             f"replay: pass {{ seed: {match.group(1)}, path: \"{match.group(2)}\", endOnFailure: true }} to fc.assert")))
     for match in list(_JS_ASSERT.finditer(output))[:4]:
         diagnostics.append(Diagnostic(tool=tool, message=match.group("msg").strip()))
-    tests = re.search(r"Tests?\s+(?P<body>.*?\d+ (?:passed|failed).*?)$", output, re.MULTILINE)
-    summary = " ".join(tests.group("body").split()) if tests else ""
+    summary = _js_summary(output)
     if code == 0:
         if re.search(r"No test files? found|no tests? found", output, re.IGNORECASE):
             return Status.INCONCLUSIVE, "no tests matched the selection", []
-        return Status.PASSED, summary or "tests passed", []
+        if not summary:
+            return Status.INCONCLUSIVE, "the test command exited 0 but printed no recognised test summary", []
+        if not re.search(r"\b[1-9]\d* (?:tests? )?pass(?:ed|ing)\b", summary):
+            return Status.INCONCLUSIVE, f"no test passed ({summary})", []
+        return Status.PASSED, summary, []
     if re.search(r"No test files? found|No tests found", output, re.IGNORECASE):
         return Status.INCONCLUSIVE, "no tests matched the selection", diagnostics
     if re.search(r"command not found|Cannot find module|ENOENT", output) and not diagnostics:
@@ -270,8 +301,11 @@ def cargo_test(code: int, output: str, tool: str = "cargo test") -> ParseResult:
     results = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed", output)
     passed = sum(int(item[1]) for item in results)
     failed = sum(int(item[2]) for item in results)
-    if code == 0 and results:
+    if code == 0 and results and passed > 0:
         return Status.PASSED, f"{passed} passed", []
+    if code == 0 and results:
+        ignored = sum(int(item) for item in re.findall(r"(\d+) ignored", output))
+        return Status.INCONCLUSIVE, f"no test ran ({ignored} ignored)", []
     if code == 0:
         return Status.INCONCLUSIVE, "cargo test exited 0 without a test summary", []
     if failed or diagnostics:
@@ -332,11 +366,12 @@ def quint(code: int, output: str, tool: str = "quint") -> ParseResult:
         return Status.FAILED, f"{len(failed_tests)} Quint test(s) failed", [
             Diagnostic(tool="quint", message=f"failed run test {name}") for name in failed_tests]
     if code == 0:
-        if "[ok]" in output or "passing" in output or "No violation" in output or output.strip() == "" \
-                or "typecheck" in tool:
-            ok = re.search(r"\[ok\][^\n]*|\d+ passing[^\n]*", output)
-            return Status.PASSED, ok.group(0).strip() if ok else "ok", []
-        return Status.PASSED, "ok", []
+        if tool == "quint typecheck":
+            return Status.PASSED, "well formed", []
+        ok = re.search(r"\[ok\][^\n]*|\b[1-9]\d* passing[^\n]*", output)
+        if ok:
+            return Status.PASSED, ok.group(0).strip(), []
+        return Status.INCONCLUSIVE, "quint exited 0 without a recognised verdict", []
     if diagnostics:
         return Status.FAILED, f"{len(diagnostics)} error(s)", diagnostics
     if "Apalache" in output and ("java" in output.lower() or "JAVA" in output):

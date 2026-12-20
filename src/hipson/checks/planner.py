@@ -424,7 +424,8 @@ def _quint_checks(project: Path, profile: Profile, changed: list[str], mode: str
             return spec
 
         specs.append(need(CheckSpec(id=f"quint.typecheck:{path}", kind="types", tier=1, component=".", cwd=cwd,
-                                    argv=[quint or "quint", "typecheck", path], parser="quint", timeout=120,
+                                    argv=[quint or "quint", "typecheck", path], parser="quint", tool="quint typecheck",
+                                    timeout=120,
                                     reason="Quint specification")))
         if item.get("tests"):
             specs.append(need(CheckSpec(id=f"quint.test:{path}", kind="tests", tier=2, component=".", cwd=cwd,

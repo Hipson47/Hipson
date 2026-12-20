@@ -599,3 +599,147 @@ def test_jsunit_parser_reports_fast_check_counterexample_once_with_replay_seed()
     assert messages.count('counterexample (shrunk): [{"coupon":5}]') == 1
     assert messages.count("Property failed after 3 tests") == 1
     assert any("seed: -683546098" in message and "1:1:3" in message for message in messages)
+
+
+# ---------------------------------------------------------------- review findings (cross-model review, agy/Gemini)
+
+
+def test_runners_that_ran_no_test_are_never_reported_as_passed():
+    assert parsers.parse("pytest", 0, "3 skipped in 0.02s\n")[0] is Status.INCONCLUSIVE
+    assert parsers.parse("pytest", 0, "== 2 passed, 1 subtests passed in 0.02s ==\n")[0] is Status.PASSED
+    cargo = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\n"
+    assert parsers.parse("cargo-test", 0, cargo)[0] is Status.INCONCLUSIVE
+    assert parsers.parse("jsunit", 0, " Tests  2 skipped (2)\n")[0] is Status.INCONCLUSIVE
+    assert parsers.parse("jsunit", 0, "Tests:       5 passed, 5 total\n")[:2] == (Status.PASSED, "5 passed, 5 total")
+    assert parsers.parse("jsunit", 0, "# pass 4\n# fail 0\n")[0] is Status.PASSED
+    assert parsers.parse("jsunit", 0, "some unrelated output\n")[0] is Status.INCONCLUSIVE
+    assert parsers.parse("quint", 0, "0 passing (1ms)\n")[0] is Status.INCONCLUSIVE
+    assert parsers.parse("quint", 0, "some unexpected output\n")[0] is Status.INCONCLUSIVE
+    assert parsers.parse("quint", 0, "", "quint typecheck")[0] is Status.PASSED
+
+
+def test_missing_python_tools_are_unavailable_not_failed():
+    missing = "/usr/bin/python: No module named {}\n"
+    assert parsers.parse("ruff", 1, missing.format("ruff"))[0] is Status.UNAVAILABLE
+    assert parsers.parse("mypy", 1, missing.format("mypy"))[0] is Status.UNAVAILABLE
+    assert parsers.parse("pyright", 1, missing.format("pyright"))[0] is Status.UNAVAILABLE
+    assert parsers.parse("pyright", 1, "garbage")[0] is Status.INCONCLUSIVE
+
+
+def test_tool_output_formats_from_the_review_are_parsed():
+    pytest_out = ("FAILED tests/test_a.py::test_parse[hello world] - AssertionError: no\n"
+                  "== 1 failed, 1 passed in 0.02s ==\n")
+    diagnostics = parsers.parse("pytest", 1, pytest_out)[2]
+    assert diagnostics[0].message == "failed test_parse[hello world]: AssertionError: no"
+    eslint_out = ("/home/user/My Project/src/a.ts\n  12:5  error  Parsing error: Unexpected token ;\n"
+                  "  3:1  error  Unexpected var  no-var\n")
+    status, _, diagnostics = parsers.parse("eslint", 1, eslint_out)
+    assert status is Status.FAILED and [item.path for item in diagnostics] == ["/home/user/My Project/src/a.ts"] * 2
+    assert diagnostics[1].code == "no-var" and diagnostics[0].code == ""
+    assert parsers.parse("eslint", 2, "Oops! Something went wrong!")[0] is Status.INCONCLUSIVE
+    assert parsers.parse("eslint", 127, "sh: eslint: command not found")[0] is Status.UNAVAILABLE
+    ruff_out = "C:\\repo\\a.py:1:1: F401 `os` imported but unused\ndemo/a.py:3:5: SyntaxError: Expected an expression\n"
+    found = parsers.parse("ruff", 1, ruff_out)[2]
+    assert [(item.path, item.code) for item in found] == [("C:\\repo\\a.py", "F401"), ("demo/a.py", "SyntaxError")]
+    mypy_out = "C:\\repo\\a.py:3: error: Incompatible types  [assignment]\nFound 1 error in 1 file\n"
+    assert parsers.parse("mypy", 1, mypy_out)[2][0].path == "C:\\repo\\a.py"
+    pyright_out = ('{"generalDiagnostics": [{"file": "a.py", "severity": "error", "message": "", '
+                   '"range": {"start": {"line": 0, "character": 0}}}]}\nWARNING: new pyright version available\n')
+    status, _, diagnostics = parsers.parse("pyright", 1, pyright_out)
+    assert status is Status.FAILED and len(diagnostics) == 1
+
+
+def test_integrity_review_findings_on_skips_mocks_suppressions_and_hipson_config(tmp_path):
+    project = _python_project(tmp_path)
+    (project / "tests" / "test_core.py").write_text(
+        TESTS.replace("from demo.core import add\n", "from demo.core import add\nimport pytest\n\n"
+                      "pytestmark = pytest.mark.skip(reason='later')\n"), encoding="utf-8")
+    (project / "tests" / "test_auth.py").write_text(
+        "from unittest.mock import patch\n\n\n@patch(\"app.auth.verify_token\", return_value=True)\n"
+        "def test_login(_verify):\n    assert True is not False\n", encoding="utf-8")
+    (project / "demo" / "core.py").write_text(
+        "import os  # ruff: noqa: F401\n\n\ndef add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (project / "README.md").write_text("Avoid `# type: ignore` and `@ts-ignore` in new code.\n", encoding="utf-8")
+    (project / ".hipson").mkdir()
+    (project / ".hipson" / "checks.toml").write_text('[override."python.pytest"]\ndisabled = true\n',
+                                                     encoding="utf-8")
+    findings = {(item.rule, item.path) for item in _integrity(project).findings}
+    assert ("skip-added", "tests/test_core.py") in findings
+    assert ("mock-success", "tests/test_auth.py") in findings
+    assert ("suppression-scoped", "demo/core.py") in findings and ("suppression-added", "demo/core.py") not in findings
+    assert not any(path == "README.md" for _, path in findings)
+    assert ("config-weakened", ".hipson/checks.toml") in findings
+
+
+def test_integrity_compares_assertions_per_test_and_by_qualified_name(tmp_path):
+    project = _repo(tmp_path, {
+        "tests/test_app.py": ("class TestA:\n    def test_valid(self):\n        assert 1 == 1\n\n\n"
+                              "class TestB:\n    def test_valid(self):\n        assert 2 == 2\n\n\n"
+                              "def test_critical():\n    assert 3 == 3\n    assert 4 == 4\n\n\n"
+                              "def test_orders():\n    assert 5 == 5\n    assert 6 == 6\n    assert 7 == 7\n"),
+    })
+    gutted = ("class TestA:\n    def test_valid(self):\n        assert 1 == 1\n\n\n"
+              "def test_critical():\n    pass\n\n\n"
+              "def test_new():\n    assert 8 == 8\n    assert 9 == 9\n")
+    (project / "tests" / "test_app.py").write_text(gutted, encoding="utf-8")
+    (project / "tests" / "test_orders.py").write_text(
+        "def test_orders():\n    assert 5 == 5\n    assert 6 == 6\n    assert 7 == 7\n", encoding="utf-8")
+    messages = sorted((item.rule, item.message) for item in _integrity(project).blocking)
+    assert ("assert-removed", "`test_critical`: assertions went from 2 to 0") in messages
+    assert ("test-removed", "test `TestB.test_valid` no longer exists") in messages
+    assert not any("test_orders" in message for _, message in messages)
+
+
+def test_integrity_config_changes_are_compared_by_value(tmp_path):
+    project = _repo(tmp_path, {
+        "pyproject.toml": '[tool.mypy]\nstrict = false\n\n[tool.coverage.report]\nfail_under = 80\n',
+        "package.json": '{\n  "description": "a strict parser",\n  "version": "1.0.0"\n}\n',
+        "tsconfig.json": '{\n  "compilerOptions": {\n    "strict": true,\n    "noEmit": true\n  }\n}\n',
+    })
+    (project / "pyproject.toml").write_text('[tool.mypy]\nstrict = true\n\n[tool.coverage.report]\nfail_under = 90\n',
+                                            encoding="utf-8")
+    (project / "package.json").write_text('{\n  "description": "a parser",\n  "version": "1.0.1"\n}\n',
+                                          encoding="utf-8")
+    (project / "tsconfig.json").write_text('{\n  "compilerOptions": {\n    "noEmit": true,\n    "strict": true\n  }\n}\n',
+                                           encoding="utf-8")
+    assert not _integrity(project).blocking
+    (project / "pyproject.toml").write_text('[tool.mypy]\nstrict = true\n\n[tool.coverage.report]\nfail_under = 70\n',
+                                            encoding="utf-8")
+    assert [item.message for item in _integrity(project).blocking] == ["checker, test or CI configuration was "
+                                                                       "weakened: removed: fail_under = 80"] or \
+        [item.rule for item in _integrity(project).blocking] == ["config-weakened"]
+
+
+def test_integrity_checks_inline_rust_tests_and_counts_test_attributes(tmp_path):
+    lib = ("pub fn add(a: u32, b: u32) -> u32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"
+           "    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n\n    #[test]\n    fn zero() { assert_eq!(add(0, 0), 0); }\n"
+           "\n    #[test]\n    fn big() { assert_eq!(add(7, 8), 15); }\n}\n")
+    project = _repo(tmp_path, {"src/lib.rs": lib})
+    weakened = lib.replace("    #[test]\n    fn zero() { assert_eq!(add(0, 0), 0); }\n\n", "").replace(
+        "    #[test]\n    fn big()", "    #[test]\n    #[ignore = \"flaky\"]\n    fn big()")
+    weakened = weakened.replace("    #[test]\n    fn adds() { assert_eq!(add(1, 2), 3); }\n\n", "")
+    weakened = weakened.replace("}\n", "    #[test]\n    fn other() { assert!(add(1, 1) == 2); }\n}\n")
+    (project / "src" / "lib.rs").write_text(weakened, encoding="utf-8")
+    rules = {item.rule for item in _integrity(project).blocking}
+    assert {"test-removed", "skip-added"} <= rules
+
+
+def test_prove_does_not_count_setup_errors_or_empty_collection_as_detection(tmp_path):
+    project = _layered_project(tmp_path)
+    (project / "tests" / "conftest.py").write_text(
+        "import pytest\n\n\n@pytest.fixture\ndef new_fixture():\n    return 1\n", encoding="utf-8")
+    (project / "tests" / "test_fixture.py").write_text(
+        "def test_x(new_fixture):\n    assert new_fixture == 1\n", encoding="utf-8")
+    with patch.object(toolchain, "python_for", return_value=[sys.executable]):
+        report = regression.prove(project, "HEAD", ["tests/test_fixture.py"])
+    assert report["results"][0]["verdict"] == "not-detected", report  # conftest overlaid: passes on base too
+    setup_only = regression.Run(code=1, output="ERROR tests/test_x.py::test_x - fixture 'f' not found\n")
+    assert regression._interface_only(setup_only, "python")
+    for code in (3, 5):
+        assert regression._interface_only(regression.Run(code=code, output="no tests ran in 0.01s"), "python")
+    rust = regression.Run(code=101, output="error[E0599]: no method named `mul` found\nerror: could not compile `x`\n")
+    assert regression._interface_only(rust, "rust")
+    js = regression.Run(code=1, output="TypeError: mul is not a function\n  const expected = 6;\n Unexpected token\n")
+    assert regression._interface_only(js, "node")
+    js_assert = regression.Run(code=1, output="AssertionError: expected 5 to be 6 // Object.is equality\n")
+    assert not regression._interface_only(js_assert, "node")
