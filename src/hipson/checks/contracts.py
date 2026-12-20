@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -31,12 +32,28 @@ def load_document(text: str, name: str) -> dict[str, Any]:
             import yaml
         except ImportError as exc:
             raise ValueError("YAML OpenAPI documents need PyYAML in Hipson's environment") from exc
-        data = yaml.safe_load(text)
+        try:
+            data = _json_value(yaml.safe_load(text))
+        except (yaml.YAMLError, RecursionError) as exc:
+            raise ValueError(str(exc)) from exc
     else:
         data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("not an OpenAPI object")
     return data
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key.isoformat() if isinstance(key, date) else str(key): _json_value(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_value(item) for item in value]
+    if isinstance(value, date):
+        return value.isoformat()
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    raise ValueError(f"unsupported YAML value: {type(value).__name__}")
 
 
 class _Differ:
@@ -212,7 +229,7 @@ DRIFT_SCRIPT = (
 )
 
 
-def openapi_drift_result(spec: CheckSpec, project: Path) -> CheckResult:
+def openapi_drift_result(spec: CheckSpec, project: Path, *, timeout: float | None = None) -> CheckResult:
     from hipson.checks.runner import run_process
 
     app, committed_path = spec.scope[0], spec.scope[1]
@@ -222,8 +239,8 @@ def openapi_drift_result(spec: CheckSpec, project: Path) -> CheckResult:
     env["PYTHONPATH"] = os.pathsep.join([*paths, env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     with tempfile.TemporaryDirectory(prefix="hipson-drift-") as scratch:  # factories may create local files
-        code, output, error = run_process([*spec.argv, "-c", DRIFT_SCRIPT, app], cwd=scratch, timeout=spec.timeout,
-                                          env=env)
+        code, output, error = run_process([*spec.argv, "-c", DRIFT_SCRIPT, app], cwd=scratch,
+                                          timeout=spec.timeout if timeout is None else timeout, env=env)
     if error or code != 0:
         status = Status.UNAVAILABLE if error == "missing" else Status.INCONCLUSIVE
         return CheckResult(id=spec.id, kind=spec.kind, status=status, exit_code=code,

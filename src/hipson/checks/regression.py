@@ -125,6 +125,11 @@ def _probe_imports(component: Component, project: Path, tree: Path, env: dict[st
     return f"base run would import {outside[0]} (outside the base copy)" if outside else ""
 
 
+def _test_file(test: str) -> str:
+    """The file of a test selector: pytest node ids (`tests/test_x.py::test_y[case]`) name a test in a file."""
+    return test.split("::", 1)[0]
+
+
 def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, keep: bool = False) -> dict[str, Any]:
     project = project.resolve()
     if not gitutil.resolve_ref(project, base):
@@ -137,17 +142,20 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
                        base, [], [])
     profile = detect(project)
     groups: dict[str, list[str]] = {}
-    for path in selected:
+    for test in selected:
+        path = _test_file(test)
+        if not (project / path).is_file():
+            return _report(Status.INCONCLUSIVE, f"{path}: no such test file", base, selected, [])
         component = _component_for(path, profile.components)
         if component is None:
             return _report(Status.INCONCLUSIVE, f"{path} belongs to no detected component", base, selected, [])
-        groups.setdefault(component.root, []).append(path)
+        groups.setdefault(component.root, []).append(test)
     components = {component.root: component for component in profile.components}
     overlay = [path for path in changed if (is_test_path(path) or PurePosixPath(path).name == "conftest.py")
                and (project / path).is_file()]
-    for path in selected:
-        if path not in overlay:
-            overlay.append(path)
+    for test in selected:
+        if _test_file(test) not in overlay:
+            overlay.append(_test_file(test))
     scratch = Path(tempfile.mkdtemp(prefix="hipson-prove-"))
     results: list[dict[str, Any]] = []
     diagnostics: list[Diagnostic] = []

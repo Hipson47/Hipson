@@ -18,9 +18,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
+from threading import current_thread, main_thread
 from typing import Any, TextIO
 
 from hipson.checks import gitutil, runner
@@ -80,11 +82,21 @@ def context_note(command: str) -> str:
     )
 
 
+def _terminate(signum: int, _frame: Any) -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 def run(event: str, *, client: str, budget: int, mode: str, stdin: TextIO, stdout: TextIO) -> int:
+    deadline = time.monotonic() + budget
+
     def say(payload: dict[str, Any]) -> None:
         stdout.write(json.dumps(payload) + "\n")
         stdout.flush()
 
+    previous_handler = None
+    if event == "stop" and current_thread() is main_thread():
+        previous_handler = signal.signal(signal.SIGTERM, _terminate)
     try:
         raw = stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
@@ -97,10 +109,13 @@ def run(event: str, *, client: str, budget: int, mode: str, stdin: TextIO, stdou
         state = _load(session_file)
         if event == "session-start":
             return _session_start(project, payload, state, session_file, say)
-        return _stop(project, state, session_file, budget, mode, client, say)
+        return _stop(project, state, session_file, deadline, mode, client, say)
     except Exception as exc:  # a hook must never crash the agent; the error is shown instead
         say({"systemMessage": f"hipson {event} hook error (stop allowed): {type(exc).__name__}: {exc}"[:500]})
         return 0
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 def _session_start(project: Path, payload: dict[str, Any], state: dict[str, Any], session_file: Path, say: Any) -> int:
@@ -114,7 +129,7 @@ def _session_start(project: Path, payload: dict[str, Any], state: dict[str, Any]
     return 0
 
 
-def _stop(project: Path, state: dict[str, Any], session_file: Path, budget: int, mode: str, client: str,
+def _stop(project: Path, state: dict[str, Any], session_file: Path, deadline: float, mode: str, client: str,
           say: Any) -> int:
     base = str(state.get("base") or "HEAD")
     if not gitutil.resolve_ref(project, base):
@@ -124,9 +139,7 @@ def _stop(project: Path, state: dict[str, Any], session_file: Path, budget: int,
     plan, _ = build_check_plan(project, mode, base)
     if not plan.checks:
         return 0
-    for spec in plan.checks:
-        spec.timeout = max(5, min(spec.timeout, budget))
-    report = runner.run_plan(plan, project, reuse=True)
+    report = runner.run_plan(plan, project, reuse=True, deadline=deadline)
     status = report["status"]
     seconds = report["duration_ms"] / 1000
     command = hipson_command()

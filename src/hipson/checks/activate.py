@@ -17,17 +17,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import shutil
 import sys
 import time
+from collections.abc import Collection
+from itertools import count
 from pathlib import Path
 from typing import Any
 
 from hipson.checks import gitutil
 from hipson.checks.hooks import hipson_command
 
-MARKER = "hipson hook"
 AGENTS_START = "<!-- hipson:verify:start -->"
 AGENTS_END = "<!-- hipson:verify:end -->"
 SKILL_NAME = "hipson-verify"
@@ -77,12 +79,21 @@ def _hook_entries(client: str, command: list[str]) -> dict[str, list[dict[str, A
     }
 
 
-def _is_ours(group: dict[str, Any]) -> bool:
-    return any(MARKER in str(hook.get("command", "")) for hook in group.get("hooks", []) if isinstance(hook, dict))
+def _is_ours(hook: Any) -> bool:
+    command = hook.get("command") if isinstance(hook, dict) else None
+    if not isinstance(command, str):
+        return False
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    return args[1:4] == ["-m", "hipson", "hook"] or (
+        args[1:2] == ["hook"] and Path(args[0]).name in ("hipson", "hipson.exe")
+    )
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
 
 
 class _Session:
@@ -92,8 +103,23 @@ class _Session:
         self.changes: list[dict[str, Any]] = []
         self.errors: list[str] = []
         self.notes: list[str] = []
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.backup_dir = gitutil.state_dir(project) / "backups" / stamp if not dry_run else Path()
+        self._backup_dir: Path | None = None
+
+    @property
+    def backup_dir(self) -> Path:
+        if self._backup_dir is None:
+            root = gitutil.state_dir(self.project) / "backups"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            for attempt in count():
+                directory = root / (stamp if attempt == 0 else f"{stamp}-{attempt:08d}")
+                try:
+                    directory.mkdir(parents=True)
+                except FileExistsError:
+                    continue
+                self._backup_dir = directory
+                break
+        assert self._backup_dir is not None
+        return self._backup_dir
 
     def write(self, relative: str, text: str, action: str) -> None:
         path = self.project / relative
@@ -101,7 +127,8 @@ class _Session:
         before = path.read_text(encoding="utf-8") if existed else None
         if before == text:
             return
-        entry: dict[str, Any] = {"path": relative, "action": action, "existed": existed, "sha256": _digest(text)}
+        content = text.replace("\n", os.linesep).encode("utf-8")
+        entry: dict[str, Any] = {"path": relative, "action": action, "existed": existed, "sha256": _digest(content)}
         if not self.dry_run:
             if existed:
                 backup = self.backup_dir / relative
@@ -109,14 +136,13 @@ class _Session:
                 shutil.copy2(path, backup)
                 entry["backup"] = str(backup)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+            path.write_bytes(content)
         self.changes.append(entry)
 
     def finish(self, kind: str) -> dict[str, Any]:
         manifest = {"kind": kind, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "project": str(self.project),
                     "changes": self.changes, "notes": self.notes, "errors": self.errors, "dry_run": self.dry_run}
         if not self.dry_run and self.changes:
-            self.backup_dir.mkdir(parents=True, exist_ok=True)
             (self.backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             manifest["backup_dir"] = str(self.backup_dir)
         return manifest
@@ -132,27 +158,46 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _merge_hooks(data: dict[str, Any], entries: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    _strip_hooks(data, entries)
+    if data.get("hooks") is None:
+        data["hooks"] = {}
     hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("hooks is not a JSON object")
     for event, groups in entries.items():
-        existing = [group for group in hooks.get(event, []) if isinstance(group, dict) and not _is_ours(group)]
+        existing = hooks.get(event)
+        if existing is None:
+            existing = []
+        if not isinstance(existing, list):
+            raise ValueError(f"hooks.{event} is not a JSON array")
         hooks[event] = existing + groups
     return data
 
 
-def _strip_hooks(data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+def _strip_hooks(data: dict[str, Any], events: Collection[str] | None = None) -> tuple[dict[str, Any], int]:
     removed = 0
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return data, 0
-    for event in list(hooks):
-        groups = hooks[event] if isinstance(hooks[event], list) else []
-        kept = [group for group in groups if not (isinstance(group, dict) and _is_ours(group))]
-        removed += len(groups) - len(kept)
+    for event, groups in list(hooks.items()):
+        if (events is not None and event not in events) or not isinstance(groups, list):
+            continue
+        kept = []
+        for group in groups:
+            commands = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(commands, list):
+                remaining = [hook for hook in commands if not _is_ours(hook)]
+                if len(remaining) != len(commands):
+                    removed += len(commands) - len(remaining)
+                    if remaining:
+                        kept.append({**group, "hooks": remaining})
+                    continue
+            kept.append(group)
         if kept:
             hooks[event] = kept
-        else:
+        elif groups:
             del hooks[event]
-    if not hooks:
+    if removed and not hooks:
         data.pop("hooks")
     return data, removed
 
@@ -166,7 +211,8 @@ def _exclude_locally(session: _Session, relative: str) -> None:
         return
     exclude = git_dir / "info" / "exclude"
     current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-    line = f"/{relative}  # added by hipson enable"
+    # gitignore has no trailing comments: the marker goes on its own line, before the pattern
+    line = f"# added by hipson enable\n/{relative}"
     if line not in current:
         session.notes.append(f"added /{relative} to .git/info/exclude")
         if not session.dry_run:
@@ -202,7 +248,12 @@ def enable(project: Path, *, clients: list[str], shared: bool = False, mcp: bool
     if mcp:
         try:
             data = _load_json(project / ".mcp.json")
-            data.setdefault("mcpServers", {})["hipson-dev"] = {
+            if data.get("mcpServers") is None:
+                data["mcpServers"] = {}
+            servers = data["mcpServers"]
+            if not isinstance(servers, dict):
+                raise ValueError("mcpServers is not a JSON object")
+            servers["hipson-dev"] = {
                 "command": sys.executable, "args": ["-m", "hipson", "mcp", "serve", "--stdio", "--profile", "dev",
                                                     "--project", "."]}
             session.write(".mcp.json", json.dumps(data, indent=2) + "\n", "add MCP server hipson-dev")
@@ -230,15 +281,22 @@ def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
             session.errors.append(f"{relative}: {exc}; left unchanged")
             continue
         if removed:
-            session.write(relative, json.dumps(data, indent=2) + "\n", f"remove {removed} hook group(s)")
+            session.write(relative, json.dumps(data, indent=2) + "\n", f"remove {removed} hook(s)")
     created = _created_files(project)
     for relative in (".claude/skills/hipson-verify/SKILL.md", ".agents/skills/hipson-verify/SKILL.md"):
         path = project / relative
         if not path.exists():
             continue
-        text = path.read_text(encoding="utf-8")
-        if relative in created and created[relative] != _digest(text):
-            session.notes.append(f"{relative} was edited after enable; kept")
+        if relative not in created:
+            session.notes.append(f"Hipson kept {relative} because it has no creation record")
+            continue
+        try:
+            digest = _digest(path.read_bytes())
+        except OSError as exc:
+            session.notes.append(f"Hipson kept {relative} because it could not be read ({exc})")
+            continue
+        if created[relative] != digest:
+            session.notes.append(f"Hipson kept {relative} because it was edited after enable")
             continue
         session.changes.append({"path": relative, "action": "delete skill"})
         if not dry_run:
@@ -254,8 +312,9 @@ def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     if mcp.exists():
         try:
             data = _load_json(mcp)
-            if "hipson-dev" in data.get("mcpServers", {}):
-                del data["mcpServers"]["hipson-dev"]
+            servers = data.get("mcpServers")
+            if isinstance(servers, dict) and "hipson-dev" in servers:
+                del servers["hipson-dev"]
                 session.write(".mcp.json", json.dumps(data, indent=2) + "\n", "remove MCP server hipson-dev")
         except (ValueError, OSError) as exc:
             session.errors.append(f".mcp.json: {exc}; left unchanged")
@@ -278,11 +337,16 @@ def _created_files(project: Path) -> dict[str, str]:
             data = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if data.get("kind") != "enable":
+        if not isinstance(data, dict):
             continue
         for change in data.get("changes", []):
-            if not change.get("existed") and change.get("sha256"):
-                created[change["path"]] = change["sha256"]
+            if data.get("kind") == "enable":
+                if change.get("existed") is False and change.get("sha256"):
+                    created[change["path"]] = change["sha256"]
+                else:
+                    created.pop(change["path"], None)
+            elif data.get("kind") == "disable" and change.get("action") == "delete skill":
+                created.pop(change["path"], None)
     return created
 
 

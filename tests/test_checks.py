@@ -459,6 +459,21 @@ def test_prove_shows_a_regression_test_detects_the_fixed_bug(tmp_path):
         assert report["status"] == "inconclusive" and report["results"][0]["verdict"] == "inconclusive"
 
 
+def test_prove_accepts_pytest_node_ids_and_reports_missing_files(tmp_path):
+    project = _layered_project(tmp_path)
+    (project / "demo" / "core.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (project / "tests" / "test_core.py").write_text(
+        "from demo.core import add\n\n\ndef test_add_regression():\n    assert add(2, 3) == 5\n\n\n"
+        "def test_add_zero():\n    assert add(0, 0) == 0\n", encoding="utf-8")
+    with patch.object(toolchain, "python_for", return_value=[sys.executable]):
+        report = regression.prove(project, "HEAD", ["tests/test_core.py::test_add_regression"])
+        assert report["status"] == "passed" and report["results"][0]["verdict"] == "detects", report
+        report = regression.prove(project, "HEAD", ["tests/test_core.py::test_add_zero"])
+        assert report["status"] == "failed" and report["results"][0]["verdict"] == "not-detected", report
+        report = regression.prove(project, "HEAD", ["tests/test_missing.py::test_x"])
+        assert report["status"] == "inconclusive" and "no such test file" in report["summary"], report
+
+
 # ---------------------------------------------------------------- hooks and activation
 
 
@@ -499,6 +514,10 @@ def test_enable_and_disable_touch_only_hipson_entries(tmp_path):
     user_settings = {"permissions": {"allow": ["Bash(ls)"]},
                      "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}
     project = _repo(tmp_path, {"AGENTS.md": "# Rules\nKeep it simple.\n"})
+    # isolate from the machine's global excludes (which may already ignore the settings file)
+    (tmp_path / "no-global-ignores").write_text("", encoding="utf-8")
+    subprocess.run(["git", "-C", str(project), "config", "core.excludesFile", str(tmp_path / "no-global-ignores")],
+                   check=True, timeout=20)
     (project / ".claude").mkdir()
     settings = project / ".claude" / "settings.local.json"
     settings.write_text(json.dumps(user_settings), encoding="utf-8")
