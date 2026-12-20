@@ -1,0 +1,12 @@
+# Invalid state transition: an order can ship before it is paid
+--- a/orders.qnt
++++ b/orders.qnt
+@@ -40,7 +40,7 @@
+   }
+ 
+   action ship(o: int): bool = all {
+-    state.get(o) == Paid,
++    Set(Submitted, Paid).contains(state.get(o)),
+     state' = state.set(o, Shipped),
+     paid' = paid,
+     lines' = lines,

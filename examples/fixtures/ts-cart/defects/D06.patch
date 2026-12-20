@@ -1,0 +1,13 @@
+# D06: removeItem matches by sku prefix
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -97,7 +97,7 @@
+ export function removeItem(cart: Cart, sku: string): Cart {
+   assertValidSku(sku);
+   return {
+-    lines: cart.lines.filter((line) => line.sku !== sku),
++    lines: cart.lines.filter((line) => !line.sku.startsWith(sku)),
+     coupon: cart.coupon,
+   };
+ }

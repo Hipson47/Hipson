@@ -1,0 +1,17 @@
+{
+  "name": "ts-cart",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "test:narrow": "vitest run example.test.ts",
+    "test:properties": "vitest run property.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "fast-check": "^3.23.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

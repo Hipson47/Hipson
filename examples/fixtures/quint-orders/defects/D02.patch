@@ -1,0 +1,11 @@
+# Missing validation: an order can be submitted without lines
+--- a/orders.qnt
++++ b/orders.qnt
+@@ -26,7 +26,6 @@
+ 
+   action submit(o: int): bool = all {
+     state.get(o) == Draft,
+-    lines.get(o) > 0,
+     state' = state.set(o, Submitted),
+     paid' = paid,
+     lines' = lines,

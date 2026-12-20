@@ -1,0 +1,13 @@
+# Empty-input crash (IndexError produces 500 instead of 422)
+diff --git a/orders/api.py b/orders/api.py
+--- a/orders/api.py
++++ b/orders/api.py
+@@ -23,7 +23,7 @@
+     @field_validator("lines")
+     @classmethod
+     def require_lines(cls, lines: list[LineRequest]) -> list[LineRequest]:
+-        if not lines:
++        if not lines[0]:
+             raise ValueError("An order needs at least one line")
+         return lines
+ 

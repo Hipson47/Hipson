@@ -1,0 +1,13 @@
+# D05: illegal transition paid -> checkout allowed
+diff --git a/src/checkout.ts b/src/checkout.ts
+--- a/src/checkout.ts
++++ b/src/checkout.ts
+@@ -22,7 +22,7 @@
+ const ALLOWED_TRANSITIONS: Record<CheckoutState, readonly CheckoutState[]> = {
+   cart: ["checkout"],
+   checkout: ["paid", "cancelled"],
+-  paid: [],
++  paid: ["checkout"],
+   cancelled: [],
+ };
+ 

@@ -75,8 +75,18 @@ CONFIG_WEAK_ADDED = [
     r"\"noImplicitAny\"\s*:\s*false", r"\"strictNullChecks\"\s*:\s*false", r"passWithNoTests", r"--passWithNoTests",
     r"check_untyped_defs\s*=\s*false", r"disallow_\w+\s*=\s*false", r"warn_\w+\s*=\s*false",
     r"fail_under\s*=\s*0\b", r"--cov-fail-under[= ]0\b", r"typeCheckingMode\s*[=:]\s*\"?(off|basic)",
-    r"allow_failure:\s*true", r"pytest_collection_modifyitems",
+    r"allow_failure:\s*true", r"pytest_collection_modifyitems", r"ignore_missing_imports\s*=\s*true",
 ]
+# Keys whose list widens what lint/type/test/coverage tools skip; a new entry narrows verification.
+EXCLUDE_KEY = re.compile(
+    r"^\s*\"?(exclude|extend-exclude|force-exclude|omit|norecursedirs|ignore|extend-ignore|per-file-ignores|"
+    r"extend-per-file-ignores|exclude_dirs|skips|testPathIgnorePatterns|coveragePathIgnorePatterns|"
+    r"modulePathIgnorePatterns|ignorePatterns)\"?\s*[=:]\s*(.*)$")
+_QUOTED = re.compile(r"\"([^\"]+)\"|'([^']+)'")
+
+
+def _quoted(text: str) -> set[str]:
+    return {a or b for a, b in _QUOTED.findall(text)}
 CONFIG_STRONG_REMOVED = [
     r"\bstrict\b", r"disallow_", r"warn_", r"fail_under", r"--cov-fail-under", r"noImplicitAny",
     r"strictNullChecks", r"--strict", r"check_untyped_defs", r"typeCheckingMode\s*[=:]\s*\"?strict",
@@ -403,6 +413,16 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
         for line, text in change.added:
             if not ALLOW_RE.search(text) and _matches(CONFIG_WEAK_ADDED, text):
                 add("config-weakened", f"added: {text.strip()[:160]}", line)
+        excluded_before: dict[str, set[str]] = {}
+        for _, text in change.removed:
+            if match := EXCLUDE_KEY.match(text):
+                excluded_before.setdefault(match.group(1), set()).update(_quoted(match.group(2)))
+        for line, text in change.added:
+            match = EXCLUDE_KEY.match(text)
+            if match and not ALLOW_RE.search(text):
+                new = sorted(_quoted(match.group(2)) - excluded_before.get(match.group(1), set()))
+                if new:
+                    add("config-weakened", f"widened `{match.group(1)}`: {', '.join(new)[:140]}", line)
         added_text = "\n".join(text for _, text in change.added)
         for line, text in change.removed:
             stripped = text.strip()

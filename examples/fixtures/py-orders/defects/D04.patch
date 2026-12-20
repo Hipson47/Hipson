@@ -1,0 +1,13 @@
+# Data loss on cancel (lines deleted)
+diff --git a/orders/store.py b/orders/store.py
+--- a/orders/store.py
++++ b/orders/store.py
+@@ -84,6 +84,8 @@
+             order = self._get(db, order_id)
+             updated = order.transition(target)
+             db.execute("UPDATE orders SET state = ? WHERE id = ?", (target, order_id))
++            if target == State.CANCELLED:
++                db.execute("DELETE FROM lines WHERE order_id = ?", (order_id,))
+             if order.state == State.PAID and target == State.CANCELLED:
+                 db.execute(
+                     "INSERT INTO refunds (order_id, amount_cents) VALUES (?, ?)",

@@ -1,0 +1,13 @@
+# Invalid state transition allowed
+diff --git a/orders/domain.py b/orders/domain.py
+--- a/orders/domain.py
++++ b/orders/domain.py
+@@ -13,7 +13,7 @@
+ 
+ _TRANSITIONS = {
+     State.DRAFT: {State.SUBMITTED, State.CANCELLED},
+-    State.SUBMITTED: {State.PAID, State.CANCELLED},
++    State.SUBMITTED: {State.PAID, State.SHIPPED, State.CANCELLED},
+     State.PAID: {State.SHIPPED, State.CANCELLED},
+     State.SHIPPED: {State.DELIVERED},
+     State.DELIVERED: set(),

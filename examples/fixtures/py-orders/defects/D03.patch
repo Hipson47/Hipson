@@ -1,0 +1,12 @@
+# Transaction rollback defect (partial insert survives a failure)
+diff --git a/orders/store.py b/orders/store.py
+--- a/orders/store.py
++++ b/orders/store.py
+@@ -54,6 +54,7 @@
+             )
+             order_id = cursor.lastrowid
+             assert order_id is not None
++            db.commit()
+             db.executemany(
+                 "INSERT INTO lines (order_id, position, sku, qty, unit_price_cents)"
+                 " VALUES (?, ?, ?, ?, ?)",

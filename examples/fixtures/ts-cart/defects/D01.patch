@@ -1,0 +1,20 @@
+# D01: rounding error (rounds once on the cart total instead of per line)
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -164,11 +164,12 @@
+ }
+ 
+ export function total(cart: Cart): number {
+-  let sum = 0;
++  let gross = 0;
+   for (const line of cart.lines) {
+-    sum += lineTotal(line, cart.coupon);
++    gross += lineTotal(line);
+   }
+-  return sum;
++  if (cart.coupon === null) return gross;
++  return Math.floor((gross * (100 - cart.coupon) + 50) / 100);
+ }
+ 
+ export function lineCount(cart: Cart): number {

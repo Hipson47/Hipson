@@ -1,0 +1,13 @@
+# API contract break (response field renamed)
+diff --git a/orders/api.py b/orders/api.py
+--- a/orders/api.py
++++ b/orders/api.py
+@@ -46,7 +46,7 @@
+     id: int
+     state: State
+     lines: list[LineResponse]
+-    total_cents: int
++    total_cents: int = Field(serialization_alias="total")
+ 
+ 
+ def create_app(database: str | Path = "orders.sqlite3") -> FastAPI:

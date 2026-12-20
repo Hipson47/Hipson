@@ -1,0 +1,27 @@
+# Missing validation (empty lines accepted)
+diff --git a/orders/api.py b/orders/api.py
+--- a/orders/api.py
++++ b/orders/api.py
+@@ -3,7 +3,7 @@
+ from typing import Annotated
+ 
+ from fastapi import FastAPI, HTTPException, Path as PathParam
+-from pydantic import BaseModel, Field, field_validator
++from pydantic import BaseModel, Field
+ 
+ from .domain import Line, State, TransitionError
+ from .pricing import PriceCache
+@@ -19,13 +19,6 @@
+ 
+ class OrderRequest(BaseModel):
+     lines: list[LineRequest] = Field(max_length=100, json_schema_extra={"minItems": 1})
+-
+-    @field_validator("lines")
+-    @classmethod
+-    def require_lines(cls, lines: list[LineRequest]) -> list[LineRequest]:
+-        if not lines:
+-            raise ValueError("An order needs at least one line")
+-        return lines
+ 
+ 
+ class TransitionRequest(BaseModel):

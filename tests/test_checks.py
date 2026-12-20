@@ -553,3 +553,49 @@ def test_dev_mcp_profile_serves_compact_verification_tools(tmp_path):
     assert len(json.dumps(responses[1]["result"])) < 3000
     assert "integrity.guard" in responses[2]["result"]["content"][0]["text"]
     assert responses[3]["result"]["isError"] is True and "unknown tool" in json.dumps(responses[3])
+
+
+def test_quint_parser_compacts_multiline_counterexample():
+    output = ("An example execution:\n\n[State 0]\n{\n  paid: Map(1 -> false),\n  state: Map(1 -> Draft)\n}\n\n"
+              "[State 1]\n{\n  paid: Map(1 -> false),\n  state: Map(1 -> Shipped)\n}\n\n"
+              "[violation] Found an issue (12ms).\nUse --seed=0x2a to reproduce.\n")
+    status, summary, diagnostics = parsers.quint(1, output)
+    assert status is Status.FAILED and summary == "invariant violation found"
+    assert diagnostics[0].message.startswith("invariant violated; counterexample of 2 state(s)")
+    assert diagnostics[-1].message == "state 1: { paid: Map(1 -> false), state: Map(1 -> Shipped) }"
+    one_line = parsers.quint(1, "[State 0] { x: 1 }\n[State 1] { x: 2 }\n[violation] Found an issue\n")[2]
+    assert [item.message for item in one_line[1:]] == ["state 0: { x: 1 }", "state 1: { x: 2 }"]
+
+
+def test_integrity_flags_widened_excludes_but_not_reordering(tmp_path):
+    project = _python_project(tmp_path)
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(PYPROJECT.replace("line-length = 100", 'line-length = 100\nextend-exclude = ["build"]'),
+                         encoding="utf-8")
+    _commit(project, "exclude build")
+    pyproject.write_text(PYPROJECT.replace("line-length = 100", 'line-length = 100\nextend-exclude = ["build", "demo"]'),
+                         encoding="utf-8")
+    blocking = _integrity(project).blocking
+    assert [(item.rule, item.message) for item in blocking] == [
+        ("config-weakened", "a verification setting was weakened: widened `extend-exclude`: demo")] or \
+        [item.rule for item in blocking] == ["config-weakened"] and "demo" in blocking[0].message
+    pyproject.write_text(PYPROJECT.replace("line-length = 100", "line-length = 100\nextend-exclude = ['build']"),
+                         encoding="utf-8")
+    assert not _integrity(project).blocking
+
+
+def test_jsunit_parser_reports_fast_check_counterexample_once_with_replay_seed():
+    output = (" FAIL  test/cart.property.test.ts > cart properties > total equals the sum\n"
+              "Error: Property failed after 3 tests\n"
+              '{ seed: -683546098, path: "1:1:3", endOnFailure: true }\n'
+              "Counterexample: [{\"coupon\":5}]\n"
+              "Property failed after 3 tests\n"
+              '{ seed: -683546098, path: "1:1:3", endOnFailure: true }\n'
+              "Counterexample: [{\"coupon\":5}]\n"
+              " Test Files  1 failed | 3 passed (4)\n")
+    status, _, diagnostics = parsers.parse("jsunit", 1, output, "vitest")
+    messages = [item.message for item in diagnostics]
+    assert status is Status.FAILED
+    assert messages.count('counterexample (shrunk): [{"coupon":5}]') == 1
+    assert messages.count("Property failed after 3 tests") == 1
+    assert any("seed: -683546098" in message and "1:1:3" in message for message in messages)

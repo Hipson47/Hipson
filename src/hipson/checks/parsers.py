@@ -224,6 +224,9 @@ def jsunit(code: int, output: str, tool: str = "tests") -> ParseResult:
         diagnostics.append(Diagnostic(tool="fast-check", message=f"counterexample (shrunk): {match.group('ce')[:400]}"))
     for match in re.finditer(r"Property failed after (\d+) tests?", output):
         diagnostics.append(Diagnostic(tool="fast-check", message=match.group(0)))
+    for match in re.finditer(r"\{ seed: (-?\d+), path: \"([\d:]+)\"", output):
+        diagnostics.append(Diagnostic(tool="fast-check", message=(
+            f"replay: pass {{ seed: {match.group(1)}, path: \"{match.group(2)}\", endOnFailure: true }} to fc.assert")))
     for match in list(_JS_ASSERT.finditer(output))[:4]:
         diagnostics.append(Diagnostic(tool=tool, message=match.group("msg").strip()))
     tests = re.search(r"Tests?\s+(?P<body>.*?\d+ (?:passed|failed).*?)$", output, re.MULTILINE)
@@ -304,15 +307,25 @@ _QUINT_ERROR = re.compile(r"^(?P<path>[^\s:]+\.qnt):(?P<line>\d+):(?P<col>\d+) -
                           re.MULTILINE)
 
 
+def _quint_trace(output: str) -> list[tuple[str, str]]:
+    """`[State N]` blocks (single- or multi-line) as (N, compact one-line body)."""
+    parts = re.split(r"^\[State (\d+)\][ \t]*", output, flags=re.MULTILINE)
+    trace = []
+    for number, body in zip(parts[1::2], parts[2::2], strict=False):
+        block = re.split(r"\n[ \t]*\n|\n(?=\[)", body, maxsplit=1)[0]
+        trace.append((number, " ".join(block.split())[:300]))
+    return trace
+
+
 def quint(code: int, output: str, tool: str = "quint") -> ParseResult:
     output = strip_ansi(output)
     diagnostics = [Diagnostic(tool="quint", path=m.group("path"), line=int(m.group("line")), column=int(m.group("col")),
                               code=m.group("code") or "", message=m.group("msg")) for m in _QUINT_ERROR.finditer(output)]
     if "[violation]" in output or "Found an issue" in output:
-        trace = re.findall(r"^\[State (\d+)\]\s*(.+)$", output, re.MULTILINE)
-        states = [f"state {number}: {' '.join(body.split())[:200]}" for number, body in trace[:8]]
-        diagnostics.append(Diagnostic(tool="quint", message="invariant violated; counterexample trace follows"))
-        diagnostics.extend(Diagnostic(tool="quint", message=line) for line in states)
+        trace = _quint_trace(output)
+        diagnostics.append(Diagnostic(tool="quint", message=f"invariant violated; counterexample of {len(trace)} state(s)"
+                                                            + (", last states:" if trace else "")))
+        diagnostics.extend(Diagnostic(tool="quint", message=f"state {number}: {body}") for number, body in trace[-3:])
         return Status.FAILED, "invariant violation found", diagnostics
     failed_tests = re.findall(r"^\s+\d+\) (\w+):", output, re.MULTILINE)
     if failed_tests:
@@ -351,4 +364,17 @@ PARSERS: dict[str, Callable[..., ParseResult]] = {
 
 def parse(parser: str, code: int, output: str, tool: str = "") -> ParseResult:
     function = PARSERS.get(parser, generic)
-    return function(code, output, tool or parser)
+    status, summary, diagnostics = function(code, output, tool or parser)
+    return status, summary, _dedupe(diagnostics)
+
+
+def _dedupe(diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+    """Drop repeated diagnostics (runners often print the same failure in a summary and again in detail)."""
+    seen: set[tuple[str, int, str]] = set()
+    unique = []
+    for item in diagnostics:
+        key = (item.path or "", item.line or 0, re.sub(r"^(Error|AssertionError):\s*", "", item.message.strip()))
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
