@@ -144,6 +144,16 @@ def test_a_second_defect_behind_the_same_counterexample_stays_visible(tmp_path):
     assert compared["counts"].get("inherited") == 1  # test_reserve
 
 
+def test_a_counterexample_with_an_irrelevant_argument_is_recognised(tmp_path):
+    # Hypothesis then prints one argument per line, with "# or any other generated value" behind the irrelevant one
+    states = PROPERTY.replace("def test_split_is_exact(total, parts):\n    assert split(total, parts) == total // parts",
+                              "def test_states(total, parts):\n    label(str(total))\n    assert parts < 5").replace("split", "label")
+    project = _shop(tmp_path, **{"tests/test_states.py": states})
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+    report, verdicts = _compare(project)
+    assert verdicts["test_states"] == "inherited", report
+
+
 def test_unstable_and_order_dependent_failures_are_uncertain(tmp_path):
     unstable = ("import itertools, pathlib\n\n\ndef test_unstable():\n"
                 "    path = pathlib.Path(__file__).with_name('count.txt')\n"

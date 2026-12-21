@@ -17,6 +17,7 @@ from tests.test_checks_baseline import (  # noqa: F401 - fixture used by name
     _edit,
     _hook,
     _project_python,
+    _repo,
     _shop,
 )
 
@@ -120,3 +121,36 @@ def test_an_interrupted_run_stops_its_tests_and_cleans_up(tmp_path, command):
     while running() and time.monotonic() < deadline:
         time.sleep(0.1)
     assert running() == [] and [item.name for item in scratch.iterdir() if item.name.startswith("hipson-")] == []
+
+
+MIXED = {
+    "api/pyproject.toml": '[project]\nname = "api"\nversion = "1"\n[dependency-groups]\ndev = ["pytest"]\n',
+    "api/tests/test_contract.py": "CONTRACT = '../../openapi.json'\n\n\ndef test_contract():\n    assert CONTRACT\n",
+    "web/package.json": '{"name": "web", "scripts": {"test": "vitest run", "typecheck": "tsc --noEmit"}, '
+                        '"devDependencies": {"vitest": "^3", "typescript": "^5"}}',
+    "web/tsconfig.json": "{}",
+    "web/src/client.ts": 'import contract from "../../openapi.json";\nexport default contract;\n',
+    "docs-site/package.json": '{"name": "docs", "scripts": {"test": "vitest run"}, "devDependencies": {"vitest": "^3"}}',
+    "docs-site/index.ts": "export const title = 'docs';\n",
+    "docs-site/README.md": "See openapi.json.\n",
+    "openapi.json": '{"openapi": "3.1.0", "info": {"title": "x", "version": "1"}, "paths": {}}',
+}
+
+
+@pytest.mark.parametrize("mode", ["fast", "standard"])
+def test_a_shared_contract_selects_the_checks_of_every_component_that_uses_it(tmp_path, mode):
+    project = _repo(tmp_path, MIXED)
+    _edit(project, "openapi.json", '"version": "1"', '"version": "2"')
+    plan, _profile = cli.build_check_plan(project, mode, "HEAD")
+    selected = {(check.component, check.id) for check in plan.checks}
+    assert {(".", "api.openapi-diff:openapi.json"), ("api", "python.pytest"), ("web", "js.test"),
+            ("web", "ts.typecheck")} <= selected
+    assert "docs-site" not in {component for component, _id in selected}  # only its README names the contract
+    assert len(selected) == len(plan.checks)
+
+
+def test_an_ordinary_change_stays_in_its_component(tmp_path):
+    project = _repo(tmp_path, MIXED)
+    _edit(project, "web/src/client.ts", "export default", "export const copy = 1;\nexport default")
+    plan, _profile = cli.build_check_plan(project, "standard", "HEAD")
+    assert {check.component for check in plan.checks} == {".", "web"}

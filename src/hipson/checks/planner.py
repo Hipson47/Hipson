@@ -17,9 +17,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hipson.checks import toolchain
+from hipson.checks import gitutil, toolchain
 from hipson.checks.model import CheckSpec
-from hipson.checks.profile import Component, Profile, is_test_path
+from hipson.checks.profile import OPENAPI_NAME, Component, Profile, is_test_path
 
 MODES = ("fast", "standard", "deep")
 PY_SUFFIXES = (".py", ".pyi")
@@ -57,6 +57,15 @@ def _owned(changed: list[str], component: Component, components: list[Component]
         if owner == component.root:
             owned.append(path)
     return owned
+
+
+def _contract_users(project: Path, contracts: list[str]) -> list[str]:
+    """Files that name a changed API contract. A contract is often shared by components that do not contain it."""
+    if not contracts:
+        return []
+    names = [part for path in contracts for part in ("-e", PurePosixPath(path).name)]
+    found = gitutil.run_git(project, "grep", "-l", "-I", "-z", "-F", "--untracked", *names, "--", ".", ":(exclude)*.md")
+    return [path for path in found.stdout.decode("utf-8", "surrogateescape").split("\0") if path and path not in contracts]
 
 
 def _argv(value: Any) -> list[str]:
@@ -111,8 +120,16 @@ def build_plan(profile: Profile, *, mode: str = "fast", base: str = "HEAD", chan
             id="integrity.guard", kind="integrity", tier=0, component=".", internal="integrity",
             reason="every change is screened for weakened tests, assertions, type checks and specifications",
         ))
+    contracts = [path for path in changed if OPENAPI_NAME.search(path)]
+    users = _contract_users(project, contracts)
+    plan.checks.extend(CheckSpec(
+        id=f"api.openapi-diff:{path}", kind="contract", tier=1, component=".", cwd=str(project), internal="openapi-diff",
+        scope=[path], reason="a committed OpenAPI document changed; breaking changes against the base are reported",
+    ) for path in contracts)
     for component in profile.components:
         owned = _owned(changed, component, profile.components)
+        if _owned(users, component, profile.components):
+            owned += [path for path in contracts if path not in owned]
         if not whole and not owned:
             continue
         builder = {"python": _python_checks, "node": _node_checks, "rust": _rust_checks}.get(component.ecosystem)
@@ -144,7 +161,7 @@ def _python_checks(project: Path, component: Component, owned: list[str], mode: 
     cwd = str(base)
     py = toolchain.python_for(base, project)
     owned_py = [path for path in owned if path.endswith(PY_SUFFIXES) and (project / path).is_file()]
-    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES for path in owned)
+    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES or OPENAPI_NAME.search(path) for path in owned)
     specs: list[CheckSpec] = []
     modules = ("pytest", "ruff", "mypy", "pyright", "hypothesis", "schemathesis")
     available = toolchain.python_modules(tuple(py), modules, cwd) if py else {}
@@ -212,15 +229,7 @@ def _python_checks(project: Path, component: Component, owned: list[str], mode: 
                                  argv=list(spec.argv), env={}, scope=list(spec.scope),
                                  reason=f"input that {committed_docs[0]} forbids must not become accepted (compared with "
                                         "the base)"))
-    openapi_files = [path for path in owned if path.lower().endswith((".json", ".yaml", ".yml"))
-                     and ("openapi" in path.lower() or "swagger" in path.lower())]
-    for path in openapi_files:
-        specs.append(CheckSpec(
-            id=f"api.openapi-diff:{path}", kind="contract", tier=1, component=component.root, cwd=cwd,
-            internal="openapi-diff", scope=[path],
-            reason="a committed OpenAPI document changed; breaking changes against the base are reported",
-        ))
-    if apps and py and (api_touched or openapi_files or mode == "deep"):
+    if apps and py and (api_touched or mode == "deep"):
         committed = [path for path in _component_openapi(project, component) if path]
         if len(committed) == 1:
             specs.append(CheckSpec(
@@ -307,7 +316,7 @@ def _node_checks(project: Path, component: Component, owned: list[str], mode: st
     deps = set(tools.get("deps", []))
     pm = toolchain.find_executable(manager)
     owned_js = [path for path in owned if path.endswith(JS_SUFFIXES) and (project / path).is_file()]
-    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES for path in owned)
+    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES or OPENAPI_NAME.search(path) for path in owned)
     specs: list[CheckSpec] = []
     missing_modules = not tools.get("node_modules")
 

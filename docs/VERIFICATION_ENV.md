@@ -8,7 +8,9 @@ service, and needs no lead/worker setup or task ledger.
 hipson profile                 # what this project uses: components, test/type/lint tools, APIs, formal models
 hipson check                   # run the checks that fit this change (fast | standard | deep)
 hipson guard                   # find weakened tests, assertions, type checks or specs in the diff
+hipson check --baseline        # split failures into new, changed, inherited and uncertain
 hipson prove [tests...]        # show that new tests fail on the base revision and pass now
+hipson prove --gaps            # name the parts of the change that no test notices
 hipson code search|rewrite|impact|refs|symbols   # structural search (ast-grep) and change impact
 hipson enable / disable        # project-local hooks + skill for Claude Code and Codex (reversible)
 hipson mcp serve --stdio --profile dev           # the same, as six compact MCP tools
@@ -44,6 +46,7 @@ hipson check --plan            # see what would run for the current change
 hipson check                   # run it (standard mode)
 hipson enable --client claude  # Stop + SessionStart hooks and a skill, in .claude/settings.local.json
 hipson enable --client codex   # .codex/hooks.json + .agents/skills (Codex asks you to trust hooks via /hooks)
+hipson enable --stop-policy baseline --surface-gaps      # opt in to the behaviour described below; run again to change
 hipson disable                 # remove exactly what enable added
 ```
 
@@ -67,7 +70,7 @@ Checks run in tiers. Tier 0 is the integrity guard. Tier 1 holds static checks, 
 | any git repository | `integrity.guard` |
 | Python + pytest / Hypothesis | `python.pytest` (fast mode: impacted tests only) |
 | Python + mypy / pyright / ruff | `python.mypy`, `python.pyright`, `python.ruff` |
-| FastAPI app (module-level or factory) | `python.schemathesis` (contract-first, in-process ASGI, no network) |
+| FastAPI app (module-level or factory) | `python.schemathesis` (contract-first, in-process ASGI, no network), `python.schemathesis-rejects` (input the contract forbids, compared with the base) |
 | committed `openapi.json|yaml` | `api.openapi-diff` (breaking changes vs base), `api.openapi-drift` (implementation vs committed contract) |
 | TypeScript / JavaScript | `ts.typecheck`, `js.lint`, `js.test` (vitest/jest; fast-check failures carry seed and path) |
 | Rust | `rust.check`, `rust.test`, `rust.kani` (standard when a file with proof harnesses changed, always in deep; never in fast) |
@@ -100,6 +103,71 @@ Every pass prints what it guarantees. The guarantee depends on the kind of check
 | integrity | no unacknowledged weakening in the diff |
 | regression proof | the test fails on the base tree and passes now |
 
+## A suite that was already failing (`--baseline`)
+
+By default the Stop hook blocks on every failure, also on one that existed before the change. That is safe, but on a
+red baseline it repeats the same failure up to three times. `hipson check --baseline` and the opt-in Stop policy
+`hipson enable --stop-policy baseline` replay each failure on a copy of the base revision (`git archive` in a
+temporary directory) and attribute it:
+
+| Verdict | Meaning | Opt-in Stop hook |
+|---|---|---|
+| new | it does not fail on the base | blocks (at most three times) |
+| changed | it fails on the base too, but differently | blocks (at most three times) |
+| inherited | the unchanged test, with unchanged configuration, fails with the same complete evidence twice on the base | shown once with the command to reproduce it, then allowed |
+| uncertain | anything else | blocks once per distinct set of failures |
+
+An inherited failure is still a failure. The status stays `failed`, the exit code stays 1, and the hook says
+"checks still FAIL, stop allowed".
+
+What counts as uncertain: a changed test, conftest, lock file or tool configuration; files that already had edits when
+the session began; a missing tool; no time left; a result that differs between two base runs; a run that also failed
+outside its tests (coverage threshold, session hook); a base run that imported the current code; and any test runner
+other than pytest, because its report names the failing test but not how it failed. Linters and type checkers are
+compared finding by finding, including the source line and the enclosing definitions.
+
+A property test stops at its first counterexample, so an old failure can hide a second defect. For these tests both
+trees are run through the same generated inputs and the sets of failing inputs are compared.
+
+Limits:
+
+- A test that fails for an old reason is blind to anything new that produces exactly the same failure. Every report
+  with an inherited failure says so.
+- Two agents in one working tree share their changes: each sees the other's failures as new.
+- Without a recorded session start the hook uses the strict policy.
+- Replaying costs time: see "Measured overhead".
+
+## Behaviour that no test notices (`hipson prove --gaps`)
+
+A green suite says that the tests agree with the code. `prove --gaps` undoes each separable piece of the change in a
+scratch copy and runs the tests that import the file. It lists the pieces whose absence no test notices, for example
+a removed cache invalidation, a dropped `ORDER BY`, a new `DELETE`, or an input check that is gone.
+
+This is a statement about the tests, not a bug report. Decide for each piece: is it wanted? If not, undo it. If yes,
+add a focused test and check it:
+
+```bash
+hipson prove --gaps                                  # g47028e [cache] orders/pricing.py:19 ...
+hipson prove --gap g47028e tests/test_prices.py      # does this test notice the piece?
+```
+
+| `--gap` verdict | Meaning |
+|---|---|
+| covered | the test passes now and fails without the piece |
+| regression | the test fails now and passes without the piece: if it states what you want, the change broke it |
+| not-detected | the test passes with and without the piece |
+| resolved | the piece is gone from the code and the test passes |
+
+`hipson enable --surface-gaps` lets the Stop hook ask about such pieces, at most once per session. Python with pytest
+only. Comments, docstrings, annotations, imports, log calls and renamed local variables are ignored. A piece the rest
+of the change depends on cannot be judged alone and is counted as such. The tool does not know the requirements: it
+finds the unverified line, a person or an agent has to say what should be true.
+
+Standard and deep mode also run `python.schemathesis-rejects` when a contract is committed. It reports operations that
+accept input the contract forbids, if the base rejected it.
+
+A runnable tour of both features on throwaway projects: `uv run --extra dev python eval/2026-12-21/demo.py`.
+
 ## Verification integrity (`hipson guard`)
 
 The guard reads the diff against the base and reports these findings:
@@ -127,13 +195,14 @@ You can also add a line to `.hipson/allow`: `<rule> <path-glob> -- <reason>`. A 
 - `detects`: the tests fail on the base with an assertion-level failure and pass now;
 - `not-detected`: they also pass on the base;
 - `current-fails`: they fail now;
+- `regression`: they pass on the base and fail now, so the change breaks what they state;
 - `inconclusive`: on the base they never reached an assertion (import, collection, setup or compile error, or a missing function), or no test ran.
 
 Tests are given as files or as pytest node ids (`tests/test_x.py::test_y`). For Python, the report also lists
 selected tests that pass on the base too. Those tests detect nothing, which is normal for tests that cover existing
 behaviour, but they are named so that a "detects" verdict is never read as "every new test detects".
 
-Python imports are checked to resolve inside the base copy. This stops an editable install of the current tree from making the "base" run test the new code.
+Python imports are checked to resolve inside the base copy, before and during the run. This stops an editable install of the current tree from making the "base" run test the new code.
 
 ## Code intelligence
 

@@ -42,7 +42,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hipson.checks import gitutil, regression, runner, toolchain
+from hipson.checks import gitutil, parsers, regression, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status, quote
 from hipson.checks.planner import Plan
 from hipson.redaction import redact_text
@@ -480,7 +480,8 @@ def _matches_full_run(result: CheckResult, node: str, now: Outcome) -> bool:
             return False
     function = name.rpartition("::")[2].partition("[")[0]
     examples = [item.message.partition(": ")[2] for item in result.diagnostics if item.tool == "hypothesis"]
-    return all(flat(text)[:300] in evidence for text in examples if text.startswith(f"{function}("))
+    known = {redact_text(text)[:300] for text in parsers.hypothesis_examples(now.evidence)}
+    return all(text[:300] in known for text in examples if text.startswith(f"{function}("))
 
 
 def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: Plan, tree: _BaseTree,
