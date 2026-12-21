@@ -532,9 +532,13 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
             elif now is not None and not _matches_full_run(result, node, now):
                 verdict, why = UNCERTAIN, "the base has the failure this test gives alone, but the full run gave another one"
         timed = {found.node for found in result.diagnostics if _TIMING.search(found.message)}
-        slow = node in timed and now is not None and now.status == "passed"
+        # Hypothesis reruns the input that was too slow; "unreliable" means it then finished in time
+        flickers = now is not None and "Unreliable test timings!" in now.evidence and "(1 sub-exception)" in now.evidence
+        slow = node in timed and now is not None and (now.status == "passed" or flickers)
         if slow:
-            why = "exceeded a time limit in the full run and passes alone (a slow machine looks the same)"
+            verdict = UNCERTAIN
+            why = "exceeded a time limit once and " + ("not when repeated" if flickers else "passes alone") + \
+                " (a slow machine looks the same)"
         path, _, name = node.partition("::")
         relative = (PurePosixPath(component) / path).as_posix() if component != "." else path
         if verdict in (INHERITED, CHANGED) and relative in plan.changed and _test_changed(project, plan.base, relative, name):

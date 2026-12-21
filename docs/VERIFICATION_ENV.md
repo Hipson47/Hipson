@@ -172,7 +172,8 @@ A runnable tour of both features on throwaway projects: `uv run --extra dev pyth
 
 The guard reads the diff against the base and reports these findings:
 
-- deleted test files, removed tests (matched by qualified name across the change), and assertions removed from a test that still exists;
+- deleted test files, removed tests, and assertions removed from a test that still exists. A renamed, moved or split Python test is recognised by its body or its assertions. Literal cases count: removing a row of `parametrize` or of a loop over a literal list is a removed assertion;
+- Python assertions that state less than before: `== 5` that became truthiness, `> 0`, `in (...)`, `isinstance` or `... or True`, a broader exception or a dropped `match`, a wider tolerance, less than half of the generated examples. A new expected value for the same expression is not reported;
 - added skips (`@pytest.mark.skip`, `pytestmark = ...skip`, `it.skip`, `#[ignore]`) and `.only`;
 - trivial asserts and exit hacks (`assert True`, `sys.exit(0)` in tests);
 - blanket suppressions (`# type: ignore`, `# noqa`, `@ts-ignore`, `eslint-disable`). Scoped suppressions are only warnings;
@@ -305,7 +306,8 @@ when it fails, and to prove with `hipson prove` that a newly written test detect
 
 - Stop hooks are cooperative. An agent or a user can ignore a block after three attempts, edit settings or run
   outside the hook. The guard and statuses make that visible; they do not enforce it.
-- Pattern-based guard rules are heuristics. They can miss creative weakening, and an intended change needs an acknowledgement.
+- Pattern-based guard rules are heuristics. They can miss creative weakening, for example narrower Hypothesis strategies or a changed helper function, and an intended change needs an acknowledgement. Weaker assertions are compared for Python only; for other languages the guard counts assertion lines.
+- A contract selects a component when a file of the component names it. A change of the producer alone does not select its consumers.
 - Schemathesis runs statelessly. Operations that need prior state (an existing order, a known SKU) are only
   covered by the drift check and by tests.
 - Fast mode's Python test selection follows static imports. Dynamic imports and plugin registries can hide a dependency. Standard mode runs the full suites of touched components.

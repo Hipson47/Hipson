@@ -16,7 +16,6 @@ in `.hipson/allow`, acknowledges a rule. A reason is mandatory. Acknowledged fin
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import io
 import re
@@ -25,7 +24,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hipson.checks import gitutil
+from hipson.checks import claims, gitutil
 from hipson.checks.model import CheckResult, Diagnostic, Status
 from hipson.checks.profile import is_test_path
 
@@ -33,6 +32,7 @@ RULES = {
     "test-deleted": "a test file was deleted",
     "test-removed": "a test case was removed",
     "assert-removed": "assertions were removed from tests",
+    "assert-weakened": "an assertion was replaced by one that states less",
     "skip-added": "a test was skipped, ignored or marked as expected to fail",
     "only-added": "a focused test (.only/fit) hides the rest of the suite",
     "suppression-added": "a blanket type/lint suppression was added",
@@ -134,7 +134,6 @@ SPEC_CONSTRAINT = re.compile(
     r"^\s*(val|def|temporal)\s+\w*(inv|Inv|safety|Safety|prop|Prop)\w*|^\s*assert\b|^\s*(INVARIANT|PROPERTY)\b|"
     r"\brequired\b"
 )
-PY_ASSERT_CALLS = re.compile(r"^(assert\w*|fail\w*)$")
 
 
 @dataclass
@@ -304,41 +303,39 @@ def _matches(patterns: list[str], text: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
-def _python_tests(source: str | None) -> tuple[dict[str, int], int] | None:
-    """Test functions (qualified by class) with their own assertion counts, plus asserts outside tests."""
+def _python_tests(source: str | None) -> tuple[dict[str, claims.TestClaims], claims.TestClaims] | None:
     if source is None:
-        return {}, 0
+        return {}, claims.TestClaims()
     try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
+        return claims.read(source)
+    except (SyntaxError, ValueError, RecursionError):
         return None
-    tests: dict[str, int] = {}
-    other = 0
 
-    def count(node: ast.AST) -> int:
-        total = 0
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Assert):
-                total += 1
-            elif isinstance(sub, ast.Call):
-                func = sub.func
-                name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-                if PY_ASSERT_CALLS.match(name) or name in {"raises", "warns", "approx"}:
-                    total += 1
-        return total
 
-    def visit(node: ast.AST, prefix: str) -> None:
-        nonlocal other
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.ClassDef):
-                visit(child, f"{prefix}{child.name}.")
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
-                tests[prefix + child.name] = count(child)
-            else:
-                other += count(child)
+@dataclass
+class _PythonTests:
+    """Tests of all changed files, so that a renamed, moved or split test is not reported as removed."""
 
-    visit(tree, "")
-    return tests, other
+    removed: list[tuple[str, str, claims.TestClaims]] = field(default_factory=list)
+    lost: list[tuple[str, str, claims.TestClaims, claims.TestClaims]] = field(default_factory=list)
+    current: set[str] = field(default_factory=set)
+    added: list[claims.TestClaims] = field(default_factory=list)
+
+    def findings(self) -> list[Finding]:
+        found = []
+        bodies = {test.body for test in self.added}
+        # only claims that call something: `assert result == 5` could be about anything
+        moved = {claim.text for test in self.added for claim in test.claims if "(" in claim.text}
+        for path, name, old in self.removed:
+            stated = {claim.text for claim in old.claims}
+            if name not in self.current and old.body not in bodies and not (stated and stated <= moved):
+                found.append(Finding("test-removed", "error", path, f"test `{name}` no longer exists"))
+        for path, name, old, new in self.lost:
+            gone = {claim.text for claim in old.claims} - {claim.text for claim in new.claims}
+            if not gone or not gone <= moved:
+                found.append(Finding("assert-removed", "error", path,
+                                     f"`{name}`: assertions went from {old.count} to {new.count}"))
+        return found
 
 
 def _load_allow_file(project: Path) -> tuple[list[dict[str, str]], list[str]]:
@@ -382,13 +379,10 @@ def analyze(project: Path, base: str = "HEAD") -> IntegrityReport:
                         inline.setdefault(change.path, {})[rule] = reason
                     else:
                         problems.append(f"{change.path}: `hipson: allow {rule}` has no reason (`-- <reason>`)")
-    python_removed_tests: list[tuple[str, str]] = []
-    python_current_tests: set[str] = set()
+    python_tests = _PythonTests()
     for change in changes:
-        findings.extend(_check_file(project, base, change, python_removed_tests, python_current_tests))
-    for path, name in python_removed_tests:
-        if name not in python_current_tests:  # a test moved to another changed file keeps its qualified name
-            findings.append(Finding("test-removed", "error", path, f"test `{name}` no longer exists"))
+        findings.extend(_check_file(project, base, change, python_tests))
+    findings.extend(python_tests.findings())
     for problem in problems:
         findings.append(Finding("allow-invalid", "warning", problem.split(":", 1)[0], problem))
     for finding in findings:
@@ -417,8 +411,7 @@ def _has_rust_tests(project: Path, base: str, change: FileChange) -> bool:
     return any("#[cfg(test)]" in text or re.search(r"#\[(tokio::)?test\b", text) for text in texts)
 
 
-def _check_file(project: Path, base: str, change: FileChange, removed_tests: list[tuple[str, str]],
-                current_tests: set[str]) -> list[Finding]:
+def _check_file(project: Path, base: str, change: FileChange, tests: _PythonTests) -> list[Finding]:
     path = change.path
     name = PurePosixPath(path).name
     test_file = is_test_path(path) or (path.endswith(".rs") and _has_rust_tests(project, base, change))
@@ -435,14 +428,17 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
             if change.status != "deleted" and (project / path).is_file() else None
         after = _python_tests(after_text)
         if before is not None and after is not None:
-            for test in sorted(set(before[0]) - set(after[0])):
-                removed_tests.append((path, test))
-            current_tests.update(after[0])
+            tests.removed += [(path, test, before[0][test]) for test in sorted(set(before[0]) - set(after[0]))]
+            tests.added += [after[0][test] for test in sorted(set(after[0]) - set(before[0]))]
+            tests.current.update(after[0])
             for test in sorted(set(before[0]) & set(after[0])):
-                if after[0][test] < before[0][test]:
-                    add("assert-removed", f"`{test}`: assertions went from {before[0][test]} to {after[0][test]}")
-            if after[1] < before[1] and change.status != "deleted":
-                add("assert-removed", f"assertions outside test functions went from {before[1]} to {after[1]}")
+                was, now = before[0][test], after[0][test]
+                if now.count < was.count:
+                    tests.lost.append((path, test, was, now))
+                for line_now, message in claims.weakened(was, now):
+                    add("assert-weakened", f"`{test}`: {message}"[:300], line_now or None)
+            if after[1].count < before[1].count and change.status != "deleted":
+                add("assert-removed", f"assertions outside test functions went from {before[1].count} to {after[1].count}")
     elif test_file:
         test_decl = re.compile(r"\b(it|test|describe)\s*\(\s*['\"`]([^'\"`]+)|fn\s+(test_\w+)")
         removed_names = {m.group(0) for _, text in change.removed if (m := test_decl.search(text))}
