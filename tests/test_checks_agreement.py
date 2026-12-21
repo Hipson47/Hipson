@@ -1,5 +1,6 @@
 """The CLI, the dev MCP tools and the stop hook describe the same tree in the same way."""
 
+import io
 import json
 import os
 import re
@@ -7,11 +8,13 @@ import signal
 import subprocess
 import sys
 import time
-
-import pytest
+from contextlib import redirect_stdout
+from unittest import SkipTest
+from unittest.mock import patch
 
 from hipson.checks import cli, mcp_dev
-from tests.test_checks_baseline import (  # noqa: F401 - fixture used by name
+from tests.support import each
+from tests.test_checks_baseline import (
     FILES,
     STOCK,
     _edit,
@@ -21,7 +24,6 @@ from tests.test_checks_baseline import (  # noqa: F401 - fixture used by name
     _shop,
 )
 
-pytestmark = pytest.mark.usefixtures("_project_python")
 FIXED = STOCK.replace("- qty - 1", "- qty")
 RUFF_MISSING = FILES["pyproject.toml"].replace('"pytest",', '"pytest", "mypy",') + "[tool.mypy]\nstrict = true\n"
 CASES = {
@@ -34,21 +36,23 @@ CASES = {
 }
 
 
-def _cli(project, capsys, *flags):
+def _cli(project, *flags):
     parser = cli.argparse.ArgumentParser()
     cli.register(parser.add_subparsers(dest="command", required=True))
     args = parser.parse_args(["check", "--project", str(project), "--mode", "fast", *flags])
-    code = args.func(args)
-    return code, capsys.readouterr().out
+    with redirect_stdout(io.StringIO()) as out:
+        code = args.func(args)
+    return code, out.getvalue()
 
 
-@pytest.mark.parametrize("case", CASES)
-def test_the_three_interfaces_agree(tmp_path, capsys, case):
+@each(*CASES)
+@_project_python
+def test_the_three_interfaces_agree(tmp_path, case):
     files, old, new = CASES[case]
     project = _shop(tmp_path, **files)
     _hook(project, "session-start")
     _edit(project, "shop/stock.py", old, new)
-    code, text = _cli(project, capsys, "--baseline", "--json")
+    code, text = _cli(project, "--baseline", "--json")
     report = json.loads(text)
     counts = report.get("baseline", {}).get("counts", {})
     status = report["status"]
@@ -69,40 +73,47 @@ def test_the_three_interfaces_agree(tmp_path, capsys, case):
         assert report["baseline"]["base"][:12] in said
 
 
-def test_a_missing_tool_is_never_reported_as_passed_by_any_interface(tmp_path, capsys, monkeypatch):
+@_project_python
+def test_a_missing_tool_is_never_reported_as_passed_by_any_interface(tmp_path):
     from hipson.checks import toolchain
 
     real = toolchain.python_modules
-    monkeypatch.setattr(toolchain, "python_modules", lambda python, modules, cwd: {
-        **real(python, modules, cwd), "mypy": False} if "mypy" in modules else real(python, modules, cwd))
-    monkeypatch.setattr(toolchain, "find_executable", lambda *args, **kwargs: None)
+
+    def without_mypy(python, modules, cwd):
+        return {name: found and name != "mypy" for name, found in real(python, modules, cwd).items()}
+
     project = _shop(tmp_path, **{"pyproject.toml": RUFF_MISSING, "shop/stock.py": FIXED})
     _hook(project, "session-start")
     _edit(project, "shop/stock.py", "code.upper()", "code.strip().upper()")
-    code, text = _cli(project, capsys)
+    with patch.object(toolchain, "python_modules", without_mypy), patch.object(
+            toolchain, "find_executable", lambda *args, **kwargs: None):
+        code, text = _cli(project)
+        answer = mcp_dev.call("check.run", {"mode": "fast"}, project)["content"][0]["text"]
+        spoken = _hook(project, "stop")
     assert code == 3 and "mypy" in text
-    assert mcp_dev.call("check.run", {"mode": "fast"}, project)["content"][0]["text"].startswith("status: inconclusive")
-    assert "inconclusive" in _hook(project, "stop")["systemMessage"]
+    assert answer.startswith("status: inconclusive") and "inconclusive" in spoken["systemMessage"]
 
 
 SLOW = "import time\nfrom shop.stock import label\n\n\ndef test_slow():\n    time.sleep(60)\n    assert label('a')\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-@pytest.mark.parametrize("command", [["prove", "--gaps"], ["check", "--baseline"]])
-def test_an_interrupted_run_stops_its_tests_and_cleans_up(tmp_path, command):
+@each(("prove", "--gaps"), ("check", "--baseline"))
+@_project_python
+def test_an_interrupted_run_stops_its_tests_and_cleans_up(tmp_path, *command):
+    if sys.platform != "linux":
+        raise SkipTest("requires Linux prctl subreaper and /proc zombie inspection")
     project = _shop(tmp_path, **{"tests/test_slow.py": SLOW, "shop/stock.py": FIXED})
     _edit(project, "shop/stock.py", "code.upper()", "code.strip().upper()")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
-    marker = f"hipson-test-{os.getpid()}-{tmp_path.name}"
+    marker = f"hipson-test-{os.getpid()}-{command[0]}"
     child = subprocess.Popen([sys.executable, "-m", "hipson", *command], cwd=project, stdout=subprocess.DEVNULL,
                              env={**os.environ, "TMPDIR": str(scratch), "PATH": path, "HIPSON_TEST_MARKER": marker})
 
     def running():
         found = []
-        for entry in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        for entry in os.listdir("/proc"):
             try:
                 with open(f"/proc/{entry}/environ", "rb") as handle:
                     if entry.isdigit() and marker.encode() in handle.read() and int(entry) != child.pid:
@@ -137,7 +148,8 @@ MIXED = {
 }
 
 
-@pytest.mark.parametrize("mode", ["fast", "standard"])
+@each("fast", "standard")
+@_project_python
 def test_a_shared_contract_selects_the_checks_of_every_component_that_uses_it(tmp_path, mode):
     project = _repo(tmp_path, MIXED)
     _edit(project, "openapi.json", '"version": "1"', '"version": "2"')
@@ -149,6 +161,7 @@ def test_a_shared_contract_selects_the_checks_of_every_component_that_uses_it(tm
     assert len(selected) == len(plan.checks)
 
 
+@_project_python
 def test_an_ordinary_change_stays_in_its_component(tmp_path):
     project = _repo(tmp_path, MIXED)
     _edit(project, "web/src/client.ts", "export default", "export const copy = 1;\nexport default")

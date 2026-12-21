@@ -1,13 +1,13 @@
 """Unverified parts of a change (`hipson prove --gaps`), on disposable projects under tmp_path."""
 
 import re
+from unittest import SkipTest
 from unittest.mock import patch
 
-import pytest
-
 from hipson.checks import cli, gaps, gitutil, parsers, regression, runner
+from tests.support import each
 from tests.test_checks import _repo
-from tests.test_checks_baseline import FILES, _edit, _hook, _project_python  # noqa: F401 - fixture used by name
+from tests.test_checks_baseline import FILES, _edit, _hook, _project_python
 
 NOTES = '''"""A small note store. Notes are never lost when a tag is removed, and listings are ordered by title."""
 
@@ -51,8 +51,6 @@ def test_remove_tag():
 '''
 GREEN = {**FILES, "shop/stock.py": FILES["shop/stock.py"].replace("- qty - 1", "- qty"), "shop/notes.py": NOTES,
          "tests/test_notes.py": TEST_NOTES}
-pytestmark = pytest.mark.usefixtures("_project_python")
-
 CASES = {  # class of defect: (original, defective, focused test written by a person)
     "cache": ("        self.rows[title] = tag\n        self.cache.pop(tag, None)\n", "        self.rows[title] = tag\n",
               "def test_focus():\n    n = Notes()\n    n.add('a', 'x')\n    n.by_tag('x')\n    n.add('b', 'x')\n"
@@ -66,7 +64,8 @@ CASES = {  # class of defect: (original, defective, focused test written by a pe
 }
 
 
-@pytest.mark.parametrize("category", CASES)
+@each(*CASES)
+@_project_python
 def test_a_silent_regression_is_named_then_proven_then_resolved(tmp_path, category):
     original, defective, focus = CASES[category]
     project = _repo(tmp_path, GREEN)
@@ -91,6 +90,7 @@ def test_a_silent_regression_is_named_then_proven_then_resolved(tmp_path, catego
     assert gaps.prove_gap(project, gap, ["tests/test_focus.py"])["verdict"] == "resolved"
 
 
+@_project_python
 def test_a_verified_change_and_edits_without_behaviour_raise_nothing(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "    def remove_tag(self, tag):\n",
@@ -102,6 +102,7 @@ def test_a_verified_change_and_edits_without_behaviour_raise_nothing(tmp_path):
     assert found["status"] == "passed" and not gaps.unnoticed(found)
 
 
+@_project_python
 def test_new_code_is_checked_statement_by_statement(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "    def remove_tag(self, tag):\n", """    def rename(self, old, new):
@@ -125,6 +126,7 @@ def test_new_code_is_checked_statement_by_statement(tmp_path):
     assert gaps.prove_gap(project, guard, ["tests/test_rename.py"])["verdict"] == "covered"
 
 
+@_project_python
 def test_an_insertion_inside_an_existing_function_is_one_piece_and_a_new_function_is_not(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "    def remove_tag(self, tag):\n",
@@ -134,6 +136,7 @@ def test_an_insertion_inside_an_existing_function_is_one_piece_and_a_new_functio
     assert ("undo", "if tag == 'old':") in kinds and not any("def count" in text for _, text in kinds)
 
 
+@_project_python
 def test_a_broken_copy_missing_tests_or_no_time_is_never_reported_as_verified(tmp_path):
     project = _repo(tmp_path, {**GREEN, ".gitignore": "__pycache__/\n.hypothesis/\nlocal.txt\n",
                                "tests/test_local.py": "from pathlib import Path\nimport shop.notes\n\n\ndef test_local():\n"
@@ -149,19 +152,21 @@ def test_a_broken_copy_missing_tests_or_no_time_is_never_reported_as_verified(tm
     assert gaps.prove_gap(project, "g000000", ["tests/test_notes.py"])["status"] == "not_applicable"
 
 
-def test_the_working_tree_is_not_modified_and_scratch_copies_are_removed(tmp_path, monkeypatch):
+@_project_python
+def test_the_working_tree_is_not_modified_and_scratch_copies_are_removed(tmp_path):
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = None")
-    monkeypatch.setattr(gaps.tempfile, "tempdir", str(scratch))
     before = gitutil.fingerprint(project)
-    gaps.find(project)
+    with patch.object(gaps.tempfile, "tempdir", str(scratch)):
+        gaps.find(project)
     assert gitutil.fingerprint(project) == before and not list(scratch.iterdir())
 
 
 # ---------------------------------------------------------------- once per session in the stop hook
 
+@_project_python
 def test_the_stop_hook_asks_about_gaps_once_and_only_when_enabled(tmp_path):
     project = _repo(tmp_path, GREEN)
     _hook(project, "session-start")
@@ -175,6 +180,7 @@ def test_the_stop_hook_asks_about_gaps_once_and_only_when_enabled(tmp_path):
     assert "decision" not in again and "passed" in again["systemMessage"]
 
 
+@_project_python
 def test_the_stop_hook_does_not_repeat_the_analysis_of_an_unchanged_tree(tmp_path):
     project = _repo(tmp_path, GREEN)
     _hook(project, "session-start")
@@ -185,6 +191,7 @@ def test_the_stop_hook_does_not_repeat_the_analysis_of_an_unchanged_tree(tmp_pat
         assert "decision" not in _hook(project, "stop", surface_gaps=True)
 
 
+@_project_python
 def test_links_out_of_the_project_and_secrets_stay_out_of_the_report(tmp_path):
     outside = tmp_path / "outside.py"
     outside.write_text("def f(x):\n    if x:\n        raise ValueError('elsewhere')\n", encoding="utf-8")
@@ -192,7 +199,7 @@ def test_links_out_of_the_project_and_secrets_stay_out_of_the_report(tmp_path):
     try:
         (project / "shop" / "linked.py").symlink_to(outside)
     except OSError:
-        pytest.skip("no symlink privilege")
+        raise SkipTest("Windows symlinks require Developer Mode or SeCreateSymbolicLinkPrivilege") from None
     _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = api_key = \"abcdef-0123456789\"")
     found = gaps.find(project)
     state = (gitutil.state_dir(project) / gaps.STATE_FILE).read_text(encoding="utf-8")
@@ -200,6 +207,7 @@ def test_links_out_of_the_project_and_secrets_stay_out_of_the_report(tmp_path):
     assert "abcdef-0123456789" not in str(found) + gaps.render(found) + state
 
 
+@_project_python
 def test_a_test_that_leaves_files_behind_does_not_look_like_proof(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"-\"")
@@ -210,19 +218,20 @@ def test_a_test_that_leaves_files_behind_does_not_look_like_proof(tmp_path):
     assert gaps.prove_gap(project, gap, ["tests/test_once.py"])["verdict"] == "not-detected"
 
 
-def test_nothing_is_left_behind_when_the_tree_cannot_be_copied(tmp_path, monkeypatch):
+@_project_python
+def test_nothing_is_left_behind_when_the_tree_cannot_be_copied(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"-\"")
     gap = gaps.find(project)["pieces"][0]["id"]
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    monkeypatch.setattr(gaps.tempfile, "tempdir", str(scratch))
-    monkeypatch.setattr(gaps, "MAX_COPY_FILES", 1)
-    assert "too many to copy" in gaps.find(project)["summary"]
-    assert gaps.prove_gap(project, gap, ["tests/test_notes.py"])["verdict"] == "not-run"
+    with patch.object(gaps.tempfile, "tempdir", str(scratch)), patch.object(gaps, "MAX_COPY_FILES", 1):
+        assert "too many to copy" in gaps.find(project)["summary"]
+        assert gaps.prove_gap(project, gap, ["tests/test_notes.py"])["verdict"] == "not-run"
     assert not list(scratch.iterdir())
 
 
+@_project_python
 def test_tests_that_import_the_working_tree_judge_nothing(tmp_path):
     project = _repo(tmp_path, {**GREEN, "tests/conftest.py": "import sys\nfrom pathlib import Path\n\n"
                                                              "sys.path.insert(0, Path('where').read_text())\n"})
@@ -232,6 +241,7 @@ def test_tests_that_import_the_working_tree_judge_nothing(tmp_path):
     assert found["status"] == "inconclusive" and not gaps.unnoticed(found) and "outside the copy" in found["summary"]
 
 
+@_project_python
 def test_renamed_local_variables_are_not_a_change_of_behaviour(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "        for title, value in self.rows.items():\n            if value == tag:\n"
@@ -244,27 +254,28 @@ def test_renamed_local_variables_are_not_a_change_of_behaviour(tmp_path):
     assert len(gaps.pieces(project, "HEAD", ["shop/notes.py"])) == 1
 
 
-@pytest.mark.parametrize("old, new, same", [
+@each(
     ("def f(a, b):\n    return a - b\n", "def f(b, a):\n    return b - a\n", False),  # keyword callers can tell
     ("def f():\n    x = 1\n    y = 2\n    return x\n", "def f():\n    x = 1\n    y = 2\n    return y\n", False),
     ("def f():\n    a = 1\n    b = 2\n    return lambda: a\n", "def f():\n    a = 1\n    b = 2\n    return lambda: b\n", False),
     ("def f(n):\n    k = n\n    return lambda: k\n", "def f(n):\n    z = n\n    return lambda: z\n", True),
     ("WAIT = 60 * 60\n", "WAIT = 3600\n", True), ("class A:\n    x = 1\n", "class A:\n    y = 1\n", False),
-])
-def test_what_counts_as_the_same_behaviour(old, new, same):
+)
+def test_what_counts_as_the_same_behaviour(_tmp_path, old, new, same):
     assert (gaps._meaning(old) == gaps._meaning(new)) is same
 
 
+@_project_python
 def test_an_effect_the_base_already_had_is_not_an_addition(tmp_path):
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "sorted(title for title, value", "sorted(title.strip() for title, value")
     assert [item.kind for item in gaps.pieces(project, "HEAD", ["shop/notes.py"])] == ["undo"]
 
 
-@pytest.mark.parametrize("output", [
+@each(
     "E   Failing test case: test_x(\nE       rows=[(\nE           'a',  # or any other generated value\nE           'x',\n"
     "E       )],\nE   )\nE   more", "Falsifying example: test_x(\n    rows=[(\n        'a',\n        'x',\n    )],\n)\n",
     "    | Falsifying example: test_x(\n    |     rows=[('a',\n    |         'x',\n    |     )],\n    | )\n",
-])
-def test_a_counterexample_over_several_lines_is_read_whole(output):
+)
+def test_a_counterexample_over_several_lines_is_read_whole(_tmp_path, output):
     assert [text.replace(" ", "") for text in parsers.hypothesis_examples(output)] == ["test_x(rows=[('a','x',)],)"]

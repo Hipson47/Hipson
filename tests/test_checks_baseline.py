@@ -5,14 +5,15 @@ The shared project starts red: `stock.reserve` has an old bug that `test_reserve
 
 import io
 import json
+import os
 import re
 import sys
+from unittest import SkipTest
 from unittest.mock import patch
-
-import pytest
 
 from hipson.checks import baseline, cli, gitutil, hooks, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Status
+from tests.support import each
 from tests.test_checks import _commit, _git, _repo
 
 STOCK = """def reserve(level, qty):
@@ -48,10 +49,8 @@ FILES = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _project_python(monkeypatch):
-    # the throwaway projects have no environment of their own; Hipson's dev environment has pytest and Hypothesis
-    monkeypatch.setattr(toolchain, "python_for", lambda component, project: [sys.executable])
+# the throwaway projects have no environment of their own; Hipson's dev environment has pytest and Hypothesis
+_project_python = patch.object(toolchain, "python_for", lambda component, project: [sys.executable])
 
 
 def _shop(tmp_path, **extra):
@@ -81,6 +80,7 @@ def _hook(project, event, session="s1", policy="baseline", surface_gaps=False, *
     return json.loads(out.getvalue()) if out.getvalue().strip() else None
 
 
+@_project_python
 def test_an_old_failure_is_inherited_and_a_new_one_is_not(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
@@ -95,6 +95,7 @@ def test_an_old_failure_is_inherited_and_a_new_one_is_not(tmp_path):
     assert text.index("NEW since the base") < text.index("ALREADY FAILING")
 
 
+@_project_python
 def test_a_different_failure_of_the_same_test_is_not_called_inherited(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "shop/stock.py", "level - qty - 1", "level - qty - 2")
@@ -104,6 +105,7 @@ def test_a_different_failure_of_the_same_test_is_not_called_inherited(tmp_path):
     assert "assert 2 == 3" in compared["items"][0]["base_evidence"]
 
 
+@_project_python
 def test_changed_tests_and_configuration_are_uncertain(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "tests/test_stock.py", "assert reserve(5, 2) == 3", "assert reserve(5, 2) == 3, 'why'")
@@ -117,6 +119,7 @@ def test_changed_tests_and_configuration_are_uncertain(tmp_path):
     assert verdicts == {"test_reserve": "uncertain"} and "conftest.py changed" in compared["items"][0]["reason"]
 
 
+@_project_python
 def test_a_renamed_failing_test_is_not_inherited(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "tests/test_stock.py", "def test_reserve", "def test_reservation")
@@ -133,6 +136,7 @@ def test_split_is_exact(total, parts):
 """
 
 
+@_project_python
 def test_a_second_defect_behind_the_same_counterexample_stays_visible(tmp_path):
     project = _shop(tmp_path, **{"tests/test_split.py": PROPERTY})
     _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
@@ -144,6 +148,7 @@ def test_a_second_defect_behind_the_same_counterexample_stays_visible(tmp_path):
     assert compared["counts"].get("inherited") == 1  # test_reserve
 
 
+@_project_python
 def test_a_counterexample_with_an_irrelevant_argument_is_recognised(tmp_path):
     # Hypothesis then prints one argument per line, with "# or any other generated value" behind the irrelevant one
     states = PROPERTY.replace("def test_split_is_exact(total, parts):\n    assert split(total, parts) == total // parts",
@@ -154,6 +159,7 @@ def test_a_counterexample_with_an_irrelevant_argument_is_recognised(tmp_path):
     assert verdicts["test_states"] == "inherited", report
 
 
+@_project_python
 def test_unstable_and_order_dependent_failures_are_uncertain(tmp_path):
     unstable = ("import itertools, pathlib\n\n\ndef test_unstable():\n"
                 "    path = pathlib.Path(__file__).with_name('count.txt')\n"
@@ -168,6 +174,7 @@ def test_unstable_and_order_dependent_failures_are_uncertain(tmp_path):
     assert verdicts["test_reserve"] == "inherited"
 
 
+@_project_python
 def test_no_time_unknown_base_and_tree_changes_never_become_inherited(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "shop/pricing.py", "qty * price", "price * qty")
@@ -183,6 +190,7 @@ def test_no_time_unknown_base_and_tree_changes_never_become_inherited(tmp_path):
     assert baseline.compare(report, plan, project)["verdict"] == "uncertain"
 
 
+@_project_python
 def test_files_edited_before_the_session_are_not_blamed_on_the_change(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "shop/pricing.py", "qty * price", "qty + price")
@@ -192,6 +200,7 @@ def test_files_edited_before_the_session_are_not_blamed_on_the_change(tmp_path):
                                                    if item["verdict"] == "uncertain")
 
 
+@_project_python
 def test_lint_findings_are_compared_one_by_one(tmp_path):
     files = {"pyproject.toml": FILES["pyproject.toml"].replace('"hypothesis"', '"ruff"') + "[tool.ruff]\nline-length = 100\n",
              "shop/old.py": "import os\n", "tests/test_stock.py": TEST_STOCK.replace("== 3", "== 2")}
@@ -205,6 +214,7 @@ def test_lint_findings_are_compared_one_by_one(tmp_path):
 
 # ---------------------------------------------------------------- the stop hook
 
+@_project_python
 def test_default_policy_still_blocks_on_an_inherited_failure(tmp_path):
     project = _shop(tmp_path)
     _hook(project, "session-start", policy="strict")
@@ -213,6 +223,7 @@ def test_default_policy_still_blocks_on_an_inherited_failure(tmp_path):
     assert [item.get("decision") for item in decisions] == ["block", "block", "block", None]
 
 
+@_project_python
 def test_baseline_policy_shows_an_inherited_failure_once_and_never_as_passed(tmp_path):
     project = _shop(tmp_path)
     _hook(project, "session-start")
@@ -224,6 +235,7 @@ def test_baseline_policy_shows_an_inherited_failure_once_and_never_as_passed(tmp
     assert "passed" not in first["systemMessage"] + second["systemMessage"]
 
 
+@_project_python
 def test_baseline_policy_blocks_new_failures_until_fixed_and_keeps_the_loop_guard(tmp_path):
     project = _shop(tmp_path)
     _hook(project, "session-start")
@@ -237,6 +249,7 @@ def test_baseline_policy_blocks_new_failures_until_fixed_and_keeps_the_loop_guar
     assert "decision" not in fixed and "still FAIL" in fixed["systemMessage"]
 
 
+@_project_python
 def test_baseline_policy_raises_an_uncertain_failure_once(tmp_path):
     project = _shop(tmp_path)
     _hook(project, "session-start")
@@ -247,6 +260,7 @@ def test_baseline_policy_raises_an_uncertain_failure_once(tmp_path):
     assert "decision" not in second and "could not be attributed" in second["systemMessage"]
 
 
+@_project_python
 def test_baseline_policy_compares_with_the_session_start_across_commits_and_sessions(tmp_path):
     project = _shop(tmp_path)
     _hook(project, "session-start", session="one")
@@ -260,6 +274,7 @@ def test_baseline_policy_compares_with_the_session_start_across_commits_and_sess
     assert "decision" not in second and "test_label" in second["systemMessage"]
 
 
+@_project_python
 def test_dirty_files_are_recorded_when_the_session_starts(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "shop/pricing.py", "qty * price", "qty + price")
@@ -270,6 +285,7 @@ def test_dirty_files_are_recorded_when_the_session_starts(tmp_path):
     assert "decision" not in _hook(project, "stop")
 
 
+@_project_python
 def test_cache_and_state_files_are_replaced_atomically(tmp_path):
     project = _shop(tmp_path)
     target = gitutil.state_dir(project) / "x.json"
@@ -278,7 +294,8 @@ def test_cache_and_state_files_are_replaced_atomically(tmp_path):
     assert target.read_text(encoding="utf-8") == "two" and [p.name for p in target.parent.glob("x.json*")] == ["x.json"]
 
 
-@pytest.mark.parametrize("policy", ["strict", "baseline"])
+@each("strict", "baseline")
+@_project_python
 def test_enable_writes_the_chosen_policy(tmp_path, policy):
     from hipson.checks import activate
 
@@ -292,6 +309,7 @@ def test_enable_writes_the_chosen_policy(tmp_path, policy):
     assert "hipson" not in (project / ".claude" / "settings.local.json").read_text(encoding="utf-8")
 
 
+@_project_python
 def test_a_time_limit_that_only_the_full_run_exceeds_is_shown_but_does_not_block(tmp_path):
     slow = ("import pathlib, time\nfrom hypothesis import given, settings, strategies as st\n"
             "from shop.stock import label\nMARK = pathlib.Path(__file__).with_name(\"slow.txt\")\n\n\n"
@@ -310,6 +328,7 @@ def test_a_time_limit_that_only_the_full_run_exceeds_is_shown_but_does_not_block
 
 # ---------------------------------------------------------------- hostile or sensitive text in test output
 
+@_project_python
 def test_text_printed_by_a_test_never_becomes_a_pytest_option(tmp_path):
     victim = tmp_path / "victim.txt"
     victim.write_text("keep", encoding="utf-8")
@@ -323,6 +342,7 @@ def test_text_printed_by_a_test_never_becomes_a_pytest_option(tmp_path):
     assert set(verdicts) == {"test_reserve", "test_noisy"} and "junitxml" not in json.dumps(compared)
 
 
+@_project_python
 def test_secrets_are_redacted_but_two_different_ones_are_not_the_same_failure(tmp_path):
     leak = "from shop.stock import label\n\n\ndef test_leak():\n    assert label('x') == 'password = \"hunter2-old\"'\n"
     project = _shop(tmp_path, **{"tests/test_leak.py": leak, "shop/stock.py": STOCK.replace(
@@ -335,6 +355,7 @@ def test_secrets_are_redacted_but_two_different_ones_are_not_the_same_failure(tm
     assert "hunter2" not in answer["reason"] + state
 
 
+@_project_python
 def test_an_unknown_tool_with_the_same_output_is_uncertain(tmp_path):
     config = FILES["pyproject.toml"] + ('[[tool.hipson.checks.check]]\nid = "smoke"\nargv = ["{python}", "-c", '
                                         '"raise SystemExit(\'broken\')"]\nmodes = ["standard"]\n')
@@ -350,6 +371,7 @@ def _tidy(project):
     _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
 
 
+@_project_python
 def test_values_that_pytest_would_shorten_are_compared(tmp_path):
     rows = "def rows():\n    out = list(range(100))\n    out[50] = -1\n    return out\n"
     check = "from shop.rows import rows\n\n\ndef test_rows():\n    assert rows() == list(range(100))\n"
@@ -360,8 +382,9 @@ def test_values_that_pytest_would_shorten_are_compared(tmp_path):
     assert _compare(project)[1]["test_rows"] == "changed"
 
 
-@pytest.mark.parametrize("before, after", [("retry in 10s", "retry in 70s"), ("mask 0xdeadbeef", "mask 0xdeadbee0"),
-                                           ("error on line 7", "error on line 9")])
+@each(("retry in 10s", "retry in 70s"), ("mask 0xdeadbeef", "mask 0xdeadbee0"),
+                                           ("error on line 7", "error on line 9"))
+@_project_python
 def test_values_that_look_like_noise_are_compared(tmp_path, before, after):
     check = "from shop.text import text\n\n\ndef test_text():\n    assert text() == 'fine'\n"
     project = _shop(tmp_path, **{"shop/text.py": f"def text():\n    return '{before}'\n", "tests/test_text.py": check})
@@ -369,6 +392,7 @@ def test_values_that_look_like_noise_are_compared(tmp_path, before, after):
     assert _compare(project)[1]["test_text"] == "changed"
 
 
+@_project_python
 def test_a_project_that_stops_at_the_first_failure_still_shows_the_second(tmp_path):
     config = FILES["pyproject.toml"] + '[tool.pytest.ini_options]\naddopts = "-x"\n'
     order = TEST_STOCK.replace("test_reserve", "test_a_reserve")
@@ -384,7 +408,8 @@ GATES = {
 }
 
 
-@pytest.mark.parametrize("gate", GATES)
+@each(*GATES)
+@_project_python
 def test_a_run_that_also_fails_outside_its_tests_is_not_inherited(tmp_path, gate):
     project = _shop(tmp_path, **{"shop/limits.py": "LIMIT = 9\n",
                                  "tests/conftest.py": "from shop.limits import LIMIT\n\n\n" + GATES[gate]})
@@ -401,13 +426,15 @@ LIB = {"lib/store/__init__.py": "", "lib/store/core.py": "def size(items):\n    
        "tests/test_core.py": "from store.core import size\n\n\ndef test_size():\n    assert size([1]) == 1\n"}
 
 
-def test_an_editable_install_does_not_make_the_base_run_test_the_new_code(tmp_path, monkeypatch):
+@_project_python
+def test_an_editable_install_does_not_make_the_base_run_test_the_new_code(tmp_path):
     project = _shop(tmp_path, **LIB)
-    monkeypatch.setenv("PYTHONPATH", str(project / "lib"))  # what an editable install's .pth file does
     _edit(project, "lib/store/core.py", "+ 1", "+ 2")
-    assert _compare(project)[1]["test_size"] == "changed"
+    with patch.dict(os.environ, PYTHONPATH=str(project / "lib")):  # what an editable install's .pth file does
+        assert _compare(project)[1]["test_size"] == "changed"
 
 
+@_project_python
 def test_a_base_run_that_imports_the_current_code_anyway_is_uncertain(tmp_path):
     files = {**LIB, "tests/conftest.py": "import json, pathlib, sys\n\n"
              "sys.path.insert(0, json.loads(pathlib.Path(__file__).with_name('where.json').read_text()))\n"}
@@ -419,6 +446,7 @@ def test_a_base_run_that_imports_the_current_code_anyway_is_uncertain(tmp_path):
     assert verdicts["test_size"] == "uncertain" and "current code" in str(compared["items"])
 
 
+@_project_python
 def test_a_failure_that_only_the_full_run_shows_is_not_covered_by_an_older_one(tmp_path):
     check = ("from shop.stock import reserve\nfrom shop.state import seen\n\n\ndef test_a_first():\n    seen.append(1)\n\n\n"
              "def test_b_second():\n    assert not (seen and seen.count(1) > LIMIT), 'state leaks'\n    assert reserve(5, 2) == 3\n")
@@ -430,6 +458,7 @@ def test_a_failure_that_only_the_full_run_shows_is_not_covered_by_an_older_one(t
     assert _compare(project)[1]["test_b_second"] == "uncertain"
 
 
+@_project_python
 def test_a_test_runner_that_only_names_the_failing_test_is_uncertain(tmp_path):
     config = FILES["pyproject.toml"] + ('[[tool.hipson.checks.check]]\nid = "ui"\nargv = ["{python}", "ui.py"]\n'
                                         'modes = ["standard"]\nparser = "jsunit"\n')
@@ -439,6 +468,7 @@ def test_a_test_runner_that_only_names_the_failing_test_is_uncertain(tmp_path):
     assert [item["verdict"] for item in _compare(project)[0]["items"]] == ["uncertain"]
 
 
+@_project_python
 def test_the_same_lint_message_for_other_code_is_not_inherited(tmp_path):
     config = FILES["pyproject.toml"].replace('"pytest",', '"pytest", "ruff",') + "[tool.ruff]\nline-length = 100\n"
     unused = "def a():\n    x = 1\n\n\ndef b():\n    return 2\n"
@@ -451,6 +481,7 @@ def test_the_same_lint_message_for_other_code_is_not_inherited(tmp_path):
     assert [item["verdict"] for item in _compare(project)[0]["items"]] == ["changed"]
 
 
+@_project_python
 def test_without_a_known_session_start_the_policy_falls_back_to_strict(tmp_path):
     project = _shop(tmp_path)
     _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
@@ -461,19 +492,23 @@ def test_without_a_known_session_start_the_policy_falls_back_to_strict(tmp_path)
     assert answer["decision"] == "block" and "session start is unknown" in answer["reason"]
 
 
-def test_a_comparison_that_breaks_never_allows_the_stop(tmp_path, monkeypatch):
+@_project_python
+def test_a_comparison_that_breaks_never_allows_the_stop(tmp_path):
     project = _shop(tmp_path)
     _hook(project, "session-start")
     _tidy(project)
-    monkeypatch.setattr(baseline, "compare", lambda *a, **k: 1 / 0)
-    answer = _hook(project, "stop")
+    with patch.object(baseline, "compare", lambda *a, **k: 1 / 0):
+        answer = _hook(project, "stop")
     assert answer["decision"] == "block" and "ZeroDivisionError" in answer["reason"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+@_project_python
 def test_a_base_that_cannot_be_copied_is_uncertain_and_blocks(tmp_path):
     project = _repo(tmp_path, FILES)
-    (project / "data").symlink_to("/nowhere/at/all")
+    try:
+        (project / "data").symlink_to("/nowhere/at/all")
+    except OSError:
+        raise SkipTest("Windows symlinks require Developer Mode or SeCreateSymbolicLinkPrivilege") from None
     _commit(project, "absolute link")
     _hook(project, "session-start")
     _tidy(project)
@@ -481,6 +516,7 @@ def test_a_base_that_cannot_be_copied_is_uncertain_and_blocks(tmp_path):
     assert answer["decision"] == "block" and "could not be replayed" in answer["reason"]
 
 
+@_project_python
 def test_another_uncertain_failure_is_raised_again(tmp_path):
     project = _shop(tmp_path, **{"requirements.txt": "a\n"})
     _hook(project, "session-start")
@@ -493,9 +529,8 @@ def test_another_uncertain_failure_is_raised_again(tmp_path):
     assert _hook(project, "stop")["decision"] == "block"
 
 
-@pytest.mark.parametrize("alone, expected, says", [("passed", "passed", True), ("failed", "failed", False),
-                                                   ("inconclusive", "failed", False)])
-def test_a_failure_beside_the_contract_check_is_never_lost(alone, expected, says):
+@each(("passed", "passed", True), ("failed", "failed", False), ("inconclusive", "failed", False))
+def test_a_failure_beside_the_contract_check_is_never_lost(_tmp_path, alone, expected, says):
     suite = CheckSpec("python.pytest", "tests", 2, ".", "")
     fuzz = CheckSpec("python.schemathesis", "tests", 2, ".", "", internal="schemathesis")
     answers = {"python.pytest": iter(["failed", alone]), "python.schemathesis": iter(["passed"])}
