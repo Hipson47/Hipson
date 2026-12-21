@@ -167,3 +167,24 @@ def test_an_ordinary_change_stays_in_its_component(tmp_path):
     _edit(project, "web/src/client.ts", "export default", "export const copy = 1;\nexport default")
     plan, _profile = cli.build_check_plan(project, "standard", "HEAD")
     assert {check.component for check in plan.checks} == {".", "web"}
+
+
+def test_disable_after_enable_leaves_the_project_as_it_was(tmp_path):
+    from hipson.checks import activate
+
+    def tree(project):
+        return {path.relative_to(project).as_posix(): path.read_bytes() for path in sorted(project.rglob("*"))
+                if path.is_file() and ".git" not in path.relative_to(project).parts}
+
+    project = _repo(tmp_path, {"a.py": "x = 1\n"})
+    before = tree(project)
+    for _ in range(2):  # a second round must not depend on records of the first one
+        activate.enable(project, clients=["claude", "codex"], mcp=True, agents_md=True)
+        activate.enable(project, clients=["claude", "codex"], mcp=True, agents_md=True, stop_policy="baseline")
+        assert len(tree(project)) > 5
+        activate.disable(project)
+        assert tree(project) == before
+    activate.enable(project, clients=["codex"], mcp=True)
+    _edit(project, ".mcp.json", '"mcpServers": {', '"mcpServers": {\n    "mine": {"command": "x"},')
+    activate.disable(project)
+    assert json.loads((project / ".mcp.json").read_text(encoding="utf-8")) == {"mcpServers": {"mine": {"command": "x"}}}

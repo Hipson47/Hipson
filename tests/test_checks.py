@@ -572,7 +572,7 @@ def test_enable_and_disable_touch_only_hipson_entries(tmp_path):
     assert json.loads(settings.read_text(encoding="utf-8")) == user_settings
     assert not (project / ".claude" / "skills").exists() and not (project / ".agents").exists()
     assert (project / "AGENTS.md").read_text(encoding="utf-8") == "# Rules\nKeep it simple.\n"
-    assert json.loads((project / ".codex" / "hooks.json").read_text(encoding="utf-8")) == {}
+    assert not (project / ".codex").exists()  # Hipson created it
 
 
 def test_integrity_ignores_patterns_quoted_in_strings(tmp_path):

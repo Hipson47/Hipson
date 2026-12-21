@@ -306,7 +306,7 @@ def test_enable_writes_the_chosen_policy(tmp_path, policy):
     activate.enable(project, clients=["claude"])
     assert "--policy" not in (project / ".claude" / "settings.local.json").read_text(encoding="utf-8")
     activate.disable(project)
-    assert "hipson" not in (project / ".claude" / "settings.local.json").read_text(encoding="utf-8")
+    assert not (project / ".claude").exists()
 
 
 @_project_python

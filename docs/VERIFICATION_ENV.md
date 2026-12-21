@@ -315,7 +315,9 @@ when it fails, and to prove with `hipson prove` that a newly written test detect
 
 ## Rollback
 
-`hipson disable` removes the hook entries, skills, MCP entry and AGENTS.md section that `enable` added. It keeps
+`hipson disable` removes the hook entries, skills, MCP entry and AGENTS.md section that `enable` added, and files that
+`enable` created if nothing else is left in them. To go back only to the default Stop policy, run `hipson enable`
+without `--stop-policy` and `--surface-gaps`. `disable` keeps
 user hooks that share a matcher group, skill files you edited or that Hipson has no creation record for, and anything
 that existed before. The `.git/info/exclude` line that keeps `.claude/settings.local.json` out of commits stays; it is
 local to the clone and harmless. The backups stay
