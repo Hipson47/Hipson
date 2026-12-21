@@ -11,7 +11,7 @@ Two kinds of pieces, Python source only:
   commit, an ordering, a cache invalidation.
 
 Pieces that cannot be undone alone (the rest of the change needs them) are counted but not judged. Comments,
-docstrings, annotations, imports and log calls are ignored. The working tree is never modified.
+docstrings, annotations, imports, log calls and the names of local variables are ignored. The working tree is never modified.
 """
 
 from __future__ import annotations
@@ -25,12 +25,14 @@ import re
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from queue import SimpleQueue
+from types import CodeType
 from typing import Any
 
-from hipson.checks import codeintel, gitutil, regression, runner
+from hipson.checks import codeintel, gitutil, parsers, regression, runner
 from hipson.checks.model import Status
 from hipson.checks.profile import Component, Profile, detect, is_test_path, list_files
 from hipson.redaction import redact_text
@@ -108,11 +110,62 @@ def _is_log(node: ast.expr) -> bool:
     return isinstance(node, ast.Call) and bool(_LOG_CALL.match(ast.unparse(node.func)))
 
 
-def _meaning(text: str) -> str | None:
+def _compiled(text: str) -> CodeType | None:
+    """The reduced module as bytecode. It is compiled, never run. None if it is not valid Python."""
     try:
-        return ast.dump(_Meaning().visit(ast.parse(text)))
+        tree = ast.fix_missing_locations(_Meaning().visit(ast.parse(text)))
+        code = compile(tree, "<change>", "exec", dont_inherit=True, optimize=0)
+        return code if isinstance(code, CodeType) else None
     except (SyntaxError, ValueError, RecursionError):
         return None
+
+
+def _behaviour(code: CodeType) -> tuple[Any, ...]:
+    """Bytecode without line numbers and without the names of local variables, which nothing outside can see."""
+    parameters = code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & 4) + bool(code.co_flags & 8)
+    return (code.co_code, code.co_exceptiontable, code.co_names, code.co_flags, code.co_varnames[:parameters],
+            len(code.co_freevars), len(code.co_cellvars),
+            tuple(_behaviour(item) if isinstance(item, CodeType) else (type(item).__name__, repr(item))
+                  for item in code.co_consts))
+
+
+def _meaning(text: str) -> tuple[Any, ...] | None:
+    code = _compiled(text)
+    return _behaviour(code) if code is not None else None
+
+
+def _functions(text: str) -> dict[str, tuple[int, int, tuple[Any, ...]]]:
+    """Qualified name -> (first line, last line, behaviour) of every function with a unique name."""
+    found: dict[str, tuple[int, int, tuple[Any, ...]]] = {}
+    repeated: set[str] = set()
+
+    def walk(code: CodeType) -> None:
+        for item in code.co_consts:
+            if isinstance(item, CodeType):
+                if item.co_flags & 2 and not item.co_name.startswith("<"):  # a function, not a class body
+                    if item.co_qualname in found:
+                        repeated.add(item.co_qualname)
+                    last = max((line for *_, line in item.co_lines() if line), default=item.co_firstlineno)
+                    found[item.co_qualname] = (item.co_firstlineno, last, _behaviour(item))
+                walk(item)
+
+    code = _compiled(text)
+    if code is not None:
+        walk(code)
+    return {name: value for name, value in found.items() if name not in repeated}
+
+
+def _only_renames(old: str, new: str) -> Callable[[Any], bool]:
+    """Tells whether a diff block lies inside a function that behaves as before (for example a renamed variable)."""
+    before, after = _functions(old), _functions(new)
+    same = [(before[name][:2], after[name][:2]) for name in before.keys() & after.keys() if before[name][2] == after[name][2]]
+
+    def inside(code: Any) -> bool:
+        _tag, i1, i2, j1, j2 = code
+        return any((i1 == i2 or (first <= i1 + 1 and i2 <= last)) and (j1 == j2 or (start <= j1 + 1 and j2 <= end))
+                   for (first, last), (start, end) in same)
+
+    return inside
 
 
 def _categorize(added: list[str], removed: list[str] | None = None) -> str:
@@ -178,8 +231,9 @@ def _undo_pieces(path: str, old: str, new: str) -> list[Piece]:
     except (SyntaxError, ValueError):
         return []
     # new definitions are judged through the statements inside them (see _drop_pieces)
-    codes = [code for code in codes if code[0] != "insert"
-             or not _only_new_definitions(range(code[3] + 1, code[4] + 1), after, tree, old_names)]
+    unchanged = _only_renames(old, new)
+    codes = [code for code in codes if not unchanged(code) and (code[0] != "insert"
+             or not _only_new_definitions(range(code[3] + 1, code[4] + 1), after, tree, old_names))]
     found: list[Piece] = []
 
     def piece(group: list[Any]) -> Piece | None:
@@ -210,13 +264,17 @@ def _undo_pieces(path: str, old: str, new: str) -> list[Piece]:
     return [item for item in found if item.category]
 
 
-def _drop_pieces(path: str, new: str, added_lines: set[int]) -> list[Piece]:
+def _drop_pieces(path: str, new: str, added_lines: dict[int, str]) -> list[Piece]:
+    """`added_lines`: changed line -> the base text it replaces. An effect that text already had is not an addition."""
     lines = new.splitlines(keepends=True)
     try:
         tree = ast.parse(new)
     except (SyntaxError, ValueError):
         return []
     found: list[Piece] = []
+
+    def is_new(node: ast.stmt | ast.expr, sign: str) -> bool:
+        return not re.search(sign, added_lines[node.lineno], re.IGNORECASE)
 
     def drop(node: ast.stmt, category: str) -> None:
         start = min([node.lineno, *[item.lineno for item in getattr(node, "decorator_list", [])]])
@@ -238,7 +296,7 @@ def _drop_pieces(path: str, new: str, added_lines: set[int]) -> list[Piece]:
     for node in ast.walk(tree):
         if getattr(node, "lineno", 0) not in added_lines:
             continue
-        if isinstance(node, ast.If) and not node.orelse and isinstance(node.body[-1], ast.Raise):
+        if isinstance(node, ast.If) and not node.orelse and isinstance(node.body[-1], ast.Raise) and is_new(node, r"\braise\b"):
             drop(node, VALIDATION)
         elif isinstance(node, ast.FunctionDef) and any("validator" in ast.unparse(item) for item in node.decorator_list):
             drop(node, VALIDATION)
@@ -249,13 +307,16 @@ def _drop_pieces(path: str, new: str, added_lines: set[int]) -> list[Piece]:
                 category = _categorize([text])
                 if called.attr in ("execute", "executemany") and not _SQL_WRITE.search(text):
                     continue
+                if not is_new(node, rf"\.{called.attr}\("):
+                    continue
                 drop(node, PERSISTENCE if category in (LOGIC, VALIDATION) else category)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _ORDER_BY.search(node.value):
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _ORDER_BY.search(node.value) and is_new(
+                node, r"\bORDER\s+BY\b"):
             source = ast.get_source_segment(new, node)
             if source and "\n" not in source:
                 rewrite(node, _ORDER_BY.sub("", source))
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "sorted" and node.args
-              and (argument := ast.get_source_segment(new, node.args[0]))):
+              and is_new(node, r"\bsorted\(") and (argument := ast.get_source_segment(new, node.args[0]))):
             rewrite(node, f"list({argument})")
     return found
 
@@ -275,10 +336,12 @@ def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
             continue
         old = gitutil.show(project, base, path)
         before = (old or "").splitlines()
-        added: set[int] = set()
-        for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, before, new.splitlines(), autojunk=False).get_opcodes():
-            if tag != "equal":
-                added.update(range(j1 + 1, j2 + 1))
+        added: dict[int, str] = {}
+        unchanged = _only_renames(old or "", new)
+        for code in difflib.SequenceMatcher(None, before, new.splitlines(), autojunk=False).get_opcodes():
+            tag, i1, i2, j1, j2 = code
+            if tag != "equal" and not unchanged(code):
+                added.update(dict.fromkeys(range(j1 + 1, j2 + 1), "\n".join(before[i1:i2])))
         if old is not None:
             found += _undo_pieces(path, old, new)
         found += _drop_pieces(path, new, added)
@@ -593,7 +656,5 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
 
 
 def _example(run: regression.Run | None) -> str:
-    if run is None:
-        return ""
-    match = re.search(r"^E?\s*(?:Falsifying example|Failing test case): (.*?\n\s*E?\s*\))", run.output, re.MULTILINE | re.DOTALL)
-    return redact_text(" ".join(re.sub(r"^E\s", "", match.group(1), flags=re.MULTILINE).split()))[:400] if match else ""
+    found = parsers.hypothesis_examples(run.output) if run is not None else []
+    return redact_text(found[0])[:400] if found else ""

@@ -40,9 +40,17 @@ _SOME_PASSED = re.compile(r"\b[1-9]\d* (?:\w+ )?passed\b")
 _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)$", re.MULTILINE)
 
 
+# One line, or a call spread over lines that closes at the indentation it started with.
 _HYPOTHESIS_EXAMPLE = re.compile(
-    r"(?:Falsifying (?:explicit )?example|Failing test case): (?P<example>[^\n]*?(?:\([^\n]*\)|\(\n.*?\n(?:E\s*)?\)))",
-    re.DOTALL)
+    r"^(?P<margin>E?[ \t|]*)(?:Falsifying (?:explicit )?example|Failing test case): "
+    r"(?P<example>[^\n]*\(\n(?:.*?\n)?(?P=margin)\)|[^\n]*?\([^\n]*\))", re.DOTALL | re.MULTILINE)
+
+
+def hypothesis_examples(output: str) -> list[str]:
+    """The shrunk counterexamples, each on one line."""
+    output = re.sub(r"[ \t]+# or any other generated value$", "", output, flags=re.MULTILINE)
+    return [" ".join(re.sub(r"^E?[ \t|]*", "", match.group("example"), flags=re.MULTILINE).split())
+            for match in _HYPOTHESIS_EXAMPLE.finditer(output)]
 _ST_SECTION = re.compile(r"^_{3,} test_api_contract\[(?P<op>[^\]]+)\] _{3,}$", re.MULTILINE)
 _ST_ISSUE = re.compile(r"^[\s|]*-\s+(?P<code>ST\d+)\s+(?P<title>.+)$", re.MULTILINE)
 _ST_EXCEPTION = re.compile(r"^E\s+(?P<exc>[A-Z]\w*(?:Error|Exception)): (?P<msg>.+)$", re.MULTILINE)
@@ -89,11 +97,9 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
                 line = int(location.group("line"))
         diagnostics.append(Diagnostic(tool=tool, path=path, line=line, node=node,
                                       message=f"{match.group(1).lower()} {name or node}" + (f": {message}" if message else "")))
-    for block in _HYPOTHESIS_EXAMPLE.finditer(output):
-        text = re.sub(r"^E\s?", "", block.group("example"), flags=re.MULTILINE)
-        example = " ".join(text.split())[:400]
+    for example in hypothesis_examples(output):
         diagnostics.append(Diagnostic(tool="hypothesis", severity="error",
-                                      message=f"counterexample (shrunk): {example}"))
+                                      message=f"counterexample (shrunk): {example[:400]}"))
     if code == 0:
         if "no tests ran" in output or not summary:
             return Status.INCONCLUSIVE, "pytest exited 0 but reported no test run", diagnostics

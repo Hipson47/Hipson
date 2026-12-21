@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from hipson.checks import cli, gaps, gitutil, regression, runner
+from hipson.checks import cli, gaps, gitutil, parsers, regression, runner
 from tests.test_checks import _repo
 from tests.test_checks_baseline import FILES, _edit, _hook, _project_python  # noqa: F401 - fixture used by name
 
@@ -202,7 +202,7 @@ def test_links_out_of_the_project_and_secrets_stay_out_of_the_report(tmp_path):
 
 def test_a_test_that_leaves_files_behind_does_not_look_like_proof(tmp_path):
     project = _repo(tmp_path, GREEN)
-    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"\" or \"\"")
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"-\"")
     leftover = ("from pathlib import Path\nfrom shop.notes import Notes\n\n\ndef test_once():\n    Notes().add('a', 'x')\n"
                 "    marker = Path(__file__).with_name('marker')\n    assert not marker.exists()\n    marker.write_text('x')\n")
     (project / "tests" / "test_once.py").write_text(leftover, encoding="utf-8")
@@ -230,3 +230,41 @@ def test_tests_that_import_the_working_tree_judge_nothing(tmp_path):
     _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"-\"")
     found = gaps.find(project)
     assert found["status"] == "inconclusive" and not gaps.unnoticed(found) and "outside the copy" in found["summary"]
+
+
+def test_renamed_local_variables_are_not_a_change_of_behaviour(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "        for title, value in self.rows.items():\n            if value == tag:\n"
+          "                self.rows[title] = \"\"\n", "        for name, found in self.rows.items():\n            # keep the note\n"
+          "            if found == tag:\n                self.rows[name] = \"\"\n")
+    assert gaps.pieces(project, "HEAD", ["shop/notes.py"]) == []
+    _edit(project, "shop/notes.py", "if found == tag", "if found != tag")
+    assert len(gaps.pieces(project, "HEAD", ["shop/notes.py"])) == 1
+    _edit(project, "shop/notes.py", "if found != tag", "if name == tag")  # another variable, not another name
+    assert len(gaps.pieces(project, "HEAD", ["shop/notes.py"])) == 1
+
+
+@pytest.mark.parametrize("old, new, same", [
+    ("def f(a, b):\n    return a - b\n", "def f(b, a):\n    return b - a\n", False),  # keyword callers can tell
+    ("def f():\n    x = 1\n    y = 2\n    return x\n", "def f():\n    x = 1\n    y = 2\n    return y\n", False),
+    ("def f():\n    a = 1\n    b = 2\n    return lambda: a\n", "def f():\n    a = 1\n    b = 2\n    return lambda: b\n", False),
+    ("def f(n):\n    k = n\n    return lambda: k\n", "def f(n):\n    z = n\n    return lambda: z\n", True),
+    ("WAIT = 60 * 60\n", "WAIT = 3600\n", True), ("class A:\n    x = 1\n", "class A:\n    y = 1\n", False),
+])
+def test_what_counts_as_the_same_behaviour(old, new, same):
+    assert (gaps._meaning(old) == gaps._meaning(new)) is same
+
+
+def test_an_effect_the_base_already_had_is_not_an_addition(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "sorted(title for title, value", "sorted(title.strip() for title, value")
+    assert [item.kind for item in gaps.pieces(project, "HEAD", ["shop/notes.py"])] == ["undo"]
+
+
+@pytest.mark.parametrize("output", [
+    "E   Failing test case: test_x(\nE       rows=[(\nE           'a',  # or any other generated value\nE           'x',\n"
+    "E       )],\nE   )\nE   more", "Falsifying example: test_x(\n    rows=[(\n        'a',\n        'x',\n    )],\n)\n",
+    "    | Falsifying example: test_x(\n    |     rows=[('a',\n    |         'x',\n    |     )],\n    | )\n",
+])
+def test_a_counterexample_over_several_lines_is_read_whole(output):
+    assert [text.replace(" ", "") for text in parsers.hypothesis_examples(output)] == ["test_x(rows=[('a','x',)],)"]
