@@ -8,10 +8,11 @@ import json
 import os
 import re
 import sys
+import time
 from unittest import SkipTest
 from unittest.mock import patch
 
-from hipson.checks import baseline, cli, gitutil, hooks, runner, toolchain
+from hipson.checks import baseline, cli, gitutil, hooks, parsers, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Status
 from tests.support import each
 from tests.test_checks import _commit, _git, _repo
@@ -545,7 +546,7 @@ def test_another_uncertain_failure_is_raised_again(tmp_path):
     assert _hook(project, "stop")["decision"] == "block"
 
 
-@each(("passed", "passed", True), ("failed", "failed", False), ("inconclusive", "failed", False))
+@each(("passed", "inconclusive", True), ("failed", "failed", False), ("inconclusive", "failed", False))
 def test_a_failure_beside_the_contract_check_is_never_lost(_tmp_path, alone, expected, says):
     suite = CheckSpec("python.pytest", "tests", 2, ".", "")
     fuzz = CheckSpec("python.schemathesis", "tests", 2, ".", "", internal="schemathesis")
@@ -557,3 +558,88 @@ def test_a_failure_beside_the_contract_check_is_never_lost(_tmp_path, alone, exp
     suites, fuzzed = runner._run_beside_fuzzers([suite, fuzz], run_check)
     assert suites.status.value == expected and (runner.UNSTABLE in suites.summary) is says
     assert fuzzed.status is Status.PASSED
+
+
+# ---------------------------------------------------------------- one test, more than one failure
+
+@each(True, False)
+@_project_python
+def test_a_new_teardown_error_is_not_covered_by_the_old_failure_of_the_same_test(tmp_path, breaks):
+    fixture = ("import pytest\nfrom shop import pricing\nfrom shop.stock import reserve\n\n\n@pytest.fixture\n"
+               "def till():\n    yield 1\n    pricing.close()\n\n\ndef test_reserve(till):\n    assert reserve(5, 2) == 3\n")
+    project = _shop(tmp_path, **{"shop/pricing.py": PRICING + "\n\ndef close():\n    pass\n", "tests/test_till.py": fixture})
+    _hook(project, "session-start")
+    _edit(project, "shop/pricing.py", "    pass\n", "    raise RuntimeError(\"data lost\")\n" if breaks else "    return\n")
+    compared, verdicts = _compare(project)
+    assert compared["verdict"] == ("mixed" if breaks else "inherited"), verdicts
+    answer = _hook(project, "stop")
+    assert ("decision" in answer) is breaks and ("data lost" in answer.get("reason", "")) is breaks
+
+
+@_project_python
+def test_a_test_that_is_unstable_because_of_shared_state_is_not_a_slow_test(tmp_path):
+    first = "import shop\nfrom shop.stock import label\n\n\ndef test_first():\n    shop.USED = label(\"a\")\n    assert shop.USED\n"
+    shared = ("import shop\nfrom hypothesis import given, settings, strategies as st\nfrom shop.stock import label\nCALLS = []\n"
+              "\n\n@settings(database=None)\n@given(st.just(\"a\"))\ndef test_shared(code):\n    CALLS.append(label(code))\n"
+              "    assert not hasattr(shop, \"USED\") or len(CALLS) > 1\n")  # fails once, and only after the other test
+    project = _shop(tmp_path, **{"tests/test_a_first.py": first, "tests/test_shared.py": shared,
+                                 "shop/stock.py": STOCK.replace("- qty - 1", "- qty")})
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+    answer = _hook(project, "stop")
+    assert answer["decision"] == "block" and "test_shared" in answer["reason"], answer
+
+
+@_project_python
+def test_an_unrelated_file_edited_before_the_session_does_not_soften_new_failures(tmp_path):
+    project = _shop(tmp_path, **{"shop/other.py": "X = 1\n"})
+    _edit(project, "shop/other.py", "X = 1", "X = 2")
+    _hook(project, "session-start")
+    _edit(project, "shop/pricing.py", "qty * price", "qty + price")
+    for _ in range(2):
+        answer = _hook(project, "stop")
+        assert answer["decision"] == "block" and "NEW since the base" in answer["reason"]
+
+
+def test_long_words_and_open_brackets_do_not_stall_the_comparison(tmp_path):
+    started = time.monotonic()
+    baseline.normalize("E   " + "A" * 200_000 + "/pytest-of-x " + "file " * 20_000)
+    parsers.hypothesis_examples("Falsifying example: f(\n" * 4000 + "Falsifying example: " + "(" * 50_000)
+    assert time.monotonic() - started < 5
+    assert baseline.normalize("in /tmp/pytest-of-me/pytest-12/x0") == "in <tmp>/x0"
+
+
+@_project_python
+def test_a_secret_in_the_name_of_a_test_is_not_repeated(tmp_path):
+    secret = "sk-" + "a1B2" * 6
+    project = _shop(tmp_path, **{"tests/test_key.py": "import pytest\nfrom shop.pricing import total\n\n\n"
+                                 f"@pytest.mark.parametrize(\"key\", [\"{secret}\"])\ndef test_key(key):\n"
+                                 "    assert total(2, 5) == 10\n"})
+    _hook(project, "session-start")
+    _edit(project, "shop/pricing.py", "qty * price", "qty + price")
+    answer = _hook(project, "stop")
+    assert "test_key" in answer["reason"] and secret not in answer["reason"]
+
+
+# ---------------------------------------------------------------- a check that breaks does not allow the stop
+
+@each("integrity", "openapi-drift")
+def test_a_check_that_breaks_is_never_a_pass(tmp_path, internal):
+    spec = CheckSpec("some.check", "integrity", 0, ".", str(tmp_path), internal=internal)
+    with patch.object(runner, "execute_spec", side_effect=OverflowError("too large")):
+        result = runner.execute(spec, tmp_path, None)
+    assert result.status is (Status.FAILED if internal == "integrity" else Status.INCONCLUSIVE)
+    assert "OverflowError" in result.summary
+
+
+@each("strict", "baseline")
+@_project_python
+def test_a_file_name_that_is_not_utf8_does_not_allow_the_stop(tmp_path, policy):
+    if sys.platform != "linux":
+        raise SkipTest("requires a filesystem that accepts file names that are not UTF-8 and FIFOs")
+    project = _shop(tmp_path)
+    _hook(project, "session-start", policy=policy)
+    with open(os.fsencode(project / "tests") + b"/test_\xff.py", "w", encoding="utf-8") as out:
+        out.write("def test_always():\n    assert True\n")
+    answer = _hook(project, "stop", policy=policy)
+    assert answer["decision"] == "block", answer

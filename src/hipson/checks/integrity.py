@@ -20,6 +20,7 @@ import fnmatch
 import io
 import re
 import tokenize
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -27,12 +28,14 @@ from typing import Any
 from hipson.checks import claims, gitutil
 from hipson.checks.model import CheckResult, Diagnostic, Status
 from hipson.checks.profile import is_test_path
+from hipson.redaction import redact_text
 
 RULES = {
     "test-deleted": "a test file was deleted",
     "test-removed": "a test case was removed",
     "assert-removed": "assertions were removed from tests",
     "assert-weakened": "an assertion was replaced by one that states less",
+    "test-unreadable": "a test file cannot be compared with its earlier version",
     "skip-added": "a test was skipped, ignored or marked as expected to fail",
     "only-added": "a focused test (.only/fit) hides the rest of the suite",
     "suppression-added": "a blanket type/lint suppression was added",
@@ -55,6 +58,7 @@ CONFIG_FILES = {"pyproject.toml", "setup.cfg", "tox.ini", "mypy.ini", ".mypy.ini
                 ".pre-commit-config.yaml", "Makefile", "justfile", "noxfile.py", "conftest.py", ".coveragerc"}
 
 SKIP_PATTERNS = [
+    r"^\s*__test__\s*=\s*False",
     r"@pytest\.mark\.(skip|skipif|xfail)\b", r"\bpytest\.(skip|xfail)\(", r"@unittest\.(skip|expectedFailure)",
     r"\bself\.skipTest\(", r"\b(it|test|describe|suite|context)\.(skip|todo|fails)\(", r"\b(xit|xtest|xdescribe)\(",
     r"#\[ignore\b", r"\bt\.Skip\(", r"^\s*pytestmark\s*=.*\bmark\.(skip|skipif|xfail)\b",
@@ -200,8 +204,8 @@ def _attach_code_view(project: Path, change: FileChange) -> None:
     view = None
     if change.path.endswith((".py", ".pyi")):
         try:
-            view = _python_code_view((project / change.path).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+            view = _python_code_view(gitutil.read_text(project, change.path) or "")
+        except (OSError, RecursionError, MemoryError):
             view = None
     for line, text in change.added:
         change.code[line] = view[line] if view and line in view else _STRING_LITERAL.sub('""', text)
@@ -303,13 +307,16 @@ def _matches(patterns: list[str], text: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
-def _python_tests(source: str | None) -> tuple[dict[str, claims.TestClaims], claims.TestClaims] | None:
+def _python_tests(source: str | None) -> tuple[dict[str, claims.TestClaims], claims.TestClaims] | str:
+    """Claims by test, or why the text cannot be read."""
     if source is None:
         return {}, claims.TestClaims()
     try:
         return claims.read(source)
-    except (SyntaxError, ValueError, RecursionError):
-        return None
+    except (SyntaxError, ValueError) as exc:
+        return f"not valid Python: {exc}"
+    except (RecursionError, MemoryError):
+        return "nested too deep to be read"
 
 
 @dataclass
@@ -318,21 +325,41 @@ class _PythonTests:
 
     removed: list[tuple[str, str, claims.TestClaims]] = field(default_factory=list)
     lost: list[tuple[str, str, claims.TestClaims, claims.TestClaims]] = field(default_factory=list)
-    current: set[str] = field(default_factory=set)
-    added: list[claims.TestClaims] = field(default_factory=list)
+    added: list[tuple[str, claims.TestClaims]] = field(default_factory=list)
 
     def findings(self) -> list[Finding]:
-        found = []
-        bodies = {test.body for test in self.added}
-        # only claims that call something: `assert result == 5` could be about anything
-        moved = {claim.text for test in self.added for claim in test.claims if "(" in claim.text}
+        found: list[Finding] = []
+        # every new test and claim stands in for one old one only
+        fresh = [test for _, test in self.added]
+        by_name = dict(self.added)
+        left = Counter(claim.key for test in fresh for claim in test.claims)
+
+        def taken(keys: Counter[str]) -> bool:
+            if not keys or keys - left or not all("(" in key for key in keys):  # `assert flag` alone could be about anything
+                return False
+            left.subtract(keys)
+            return True
+
+        def use(test: claims.TestClaims) -> None:
+            fresh.remove(test)
+            left.subtract(Counter(claim.key for claim in test.claims))
+
         for path, name, old in self.removed:
-            stated = {claim.text for claim in old.claims}
-            if name not in self.current and old.body not in bodies and not (stated and stated <= moved):
+            same = next((test for test in fresh if test.body == old.body), None)
+            if same is not None:  # renamed or moved
+                use(same)
+                continue
+            moved = by_name.get(name)
+            if moved is not None and any(test is moved for test in fresh):  # moved to another file and edited there
+                use(moved)
+                if moved.count < old.count:
+                    self.lost.append((path, name, old, moved))
+                found += [Finding("assert-weakened", "error", path, f"`{name}`: {message}"[:300])
+                          for _, message in claims.weakened(old, moved)]
+            elif not taken(Counter(claim.key for claim in old.claims)):
                 found.append(Finding("test-removed", "error", path, f"test `{name}` no longer exists"))
         for path, name, old, new in self.lost:
-            gone = {claim.text for claim in old.claims} - {claim.text for claim in new.claims}
-            if not gone or not gone <= moved:
+            if not taken(Counter(claim.key for claim in old.claims) - Counter(claim.key for claim in new.claims)):
                 found.append(Finding("assert-removed", "error", path,
                                      f"`{name}`: assertions went from {old.count} to {new.count}"))
         return found
@@ -405,9 +432,8 @@ def _has_rust_tests(project: Path, base: str, change: FileChange) -> bool:
     texts = [text for _, text in change.added + change.removed]
     if change.status != "added":
         texts.append(gitutil.show(project, base, change.path) or "")
-    current = project / change.path
-    if change.status != "deleted" and current.is_file():
-        texts.append(current.read_text(encoding="utf-8", errors="replace"))
+    if change.status != "deleted":
+        texts.append(gitutil.read_text(project, change.path) or "")
     return any("#[cfg(test)]" in text or re.search(r"#\[(tokio::)?test\b", text) for text in texts)
 
 
@@ -424,13 +450,15 @@ def _check_file(project: Path, base: str, change: FileChange, tests: _PythonTest
         add("test-deleted", "test file deleted")
     if test_file and path.endswith(".py"):
         before = _python_tests(gitutil.show(project, base, path) if change.status != "added" else None)
-        after_text = (project / path).read_text(encoding="utf-8", errors="replace") \
-            if change.status != "deleted" and (project / path).is_file() else None
-        after = _python_tests(after_text)
-        if before is not None and after is not None:
+        after = _python_tests(gitutil.read_text(project, path) if change.status != "deleted" else None)
+        if isinstance(before, str) or isinstance(after, str):
+            # tests that could be read before and cannot now may be gone; otherwise nothing is known to be lost
+            hides = isinstance(after, str) and not isinstance(before, str) and bool(before[0] or before[1].count)
+            problem = after if isinstance(after, str) else f"the version on the base is {before}"
+            found.append(Finding("test-unreadable", "error" if hides else "warning", path, problem[:300]))
+        else:
             tests.removed += [(path, test, before[0][test]) for test in sorted(set(before[0]) - set(after[0]))]
-            tests.added += [after[0][test] for test in sorted(set(after[0]) - set(before[0]))]
-            tests.current.update(after[0])
+            tests.added += [(test, after[0][test]) for test in sorted(set(after[0]) - set(before[0]))]
             for test in sorted(set(before[0]) & set(after[0])):
                 was, now = before[0][test], after[0][test]
                 if now.count < was.count:
@@ -530,8 +558,8 @@ def as_result(report: IntegrityReport) -> CheckResult:
     diagnostics = [
         Diagnostic(tool="integrity", path=item.path, line=item.line or 0, code=item.rule,
                    severity="info" if item.acknowledged else item.severity,
-                   message=(f"{RULES.get(item.rule, item.rule)}: {item.message}"
-                            + (f" [acknowledged: {item.reason}]" if item.acknowledged else "")))
+                   message=redact_text(f"{RULES.get(item.rule, item.rule)}: {item.message}"
+                                       + (f" [acknowledged: {item.reason}]" if item.acknowledged else "")))
         for item in sorted(report.findings, key=lambda f: (f.acknowledged, f.severity != "error", f.path))
     ]
     blocking = report.blocking

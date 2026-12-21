@@ -39,6 +39,7 @@ from hipson.checks.planner import Plan
 
 TAIL_LINES = 40
 UNSTABLE = "failed once beside the contract check and passed when repeated alone"
+MAX_REDACTED = 100_000
 CACHE_FILE = "last-check.json"
 
 
@@ -78,8 +79,9 @@ _parallel_processes: ContextVar[_RunningProcesses | None] = ContextVar("_paralle
 def _tail(text: str) -> str:
     from hipson.redaction import redact_text
 
-    lines = text.strip().splitlines()[-TAIL_LINES:]
-    return redact_text("\n".join(line[:400] for line in lines))
+    # redacted before it is cut: half a key or an opening quote alone is not recognised any more
+    lines = redact_text(text.strip()[-MAX_REDACTED:]).splitlines()[-TAIL_LINES:]
+    return "\n".join(line[:400] for line in lines)
 
 
 def environment(spec: CheckSpec) -> dict[str, str]:
@@ -173,7 +175,13 @@ def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | Non
     if deadline is not None and started >= deadline and not spec.unavailable and spec.internal != "skip":
         return _budget_exhausted(spec)
     timeout = spec.timeout if deadline is None else min(spec.timeout, deadline - started)
-    result = execute_spec(spec, project, plan, timeout)
+    try:
+        result = execute_spec(spec, project, plan, timeout)
+    except Exception as exc:  # one check that breaks must not take the others with it
+        # The change itself can be what the guard cannot read, so a guard that breaks fails.
+        broken = Status.FAILED if spec.internal == "integrity" else Status.INCONCLUSIVE
+        result = CheckResult(id=spec.id, kind=spec.kind, status=broken,
+                             summary=f"the check itself broke: {type(exc).__name__}: {exc}"[:300])
     elapsed = time.monotonic() - started
     if (deadline is not None and spec.internal in ("integrity", "openapi-diff") and elapsed >= timeout
             and result.status is not Status.FAILED):  # a completed failure stays a failure
@@ -311,7 +319,7 @@ def _schemathesis_rejects(spec: CheckSpec, project: Path, plan: Plan, timeout: f
     try:
         tree = scratch / "base"
         tree.mkdir()
-        if base is None or gitutil.run_git(project, "merge-base", "--is-ancestor", base, "HEAD").returncode != 0:
+        if base is None or not gitutil.is_ancestor(project, base):
             raise RuntimeError("the base is not an ancestor of HEAD, so its code is not run")
         regression.extract_base(project, base, tree)
         regression.link_environments(project, tree, {spec.component})
@@ -382,7 +390,8 @@ def _run_beside_fuzzers(specs: list[CheckSpec], run_check: Callable[[CheckSpec],
     """Contract fuzzing next to the test suites. Suites still run one after another.
 
     The app under test may share something with its own tests (a database, a file), so anything but a pass is
-    run again alone. A failure is only replaced by a run that completed, and a pass after a failure says so.
+    run again alone. If it passes then, either the two disturbed each other or the suite is unstable: that is not
+    a failure of this change for certain, but it is not a pass either.
     """
     suites = [spec for spec in specs if spec.internal not in _FUZZERS]
     groups = [group for group in [suites, *([spec] for spec in specs if spec.internal in _FUZZERS)] if group]
@@ -396,7 +405,7 @@ def _run_beside_fuzzers(specs: list[CheckSpec], run_check: Callable[[CheckSpec],
         alone = run_check(spec)
         if first.status is Status.FAILED and alone.status is Status.PASSED:
             what = first.diagnostics[0].message[:160] if first.diagnostics else first.summary
-            alone.summary += f"; {UNSTABLE} ({what})"
+            alone.status, alone.summary = Status.INCONCLUSIVE, f"{UNSTABLE} ({what})"
         elif first.status is Status.FAILED and alone.status is not Status.FAILED:
             return first
         return alone
@@ -457,7 +466,7 @@ def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool
     definite = report["status"] in (Status.PASSED.value, Status.FAILED.value, Status.NOT_APPLICABLE.value)
     if fingerprint and definite and (deadline is None or time.monotonic() < deadline):
         try:
-            gitutil.write_atomic(gitutil.state_dir(project) / CACHE_FILE, json.dumps(report, ensure_ascii=False))
+            gitutil.write_atomic(gitutil.state_dir(project) / CACHE_FILE, json.dumps(report))
         except OSError:
             pass
     return report

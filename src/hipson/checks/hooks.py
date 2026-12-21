@@ -203,7 +203,7 @@ def _stop(project: Path, state: dict[str, Any], session_file: Path, deadline: fl
         _save(session_file, state)
         reason = (f"Hipson verification failed for this change (attempt {blocks}/{MAX_BLOCKS}, base {base[:12]}). "
                   f"{caution}Fix the failures below. If a failure is intended or unrelated to your task, say so explicitly "
-                  "to the user instead of weakening the check.\n\n" + report["feedback"])
+                  f"to the user instead of weakening the check.\n\n{UNTRUSTED}\n" + report["feedback"])
         if len(reason) > MAX_REASON:
             reason = reason[:MAX_REASON] + f"\n... (truncated; run `{command} check` for the full report)"
         reason += f"\nRerun: {command} check --mode {mode}"
@@ -214,15 +214,13 @@ def _stop(project: Path, state: dict[str, Any], session_file: Path, deadline: fl
         return 0
     _save(session_file, state)
     if status == "inconclusive":
-        problems = [f"{item['id']} ({item['status']}: {item['summary'][:80]})" for item in report["results"]
+        problems = [f"{item['id']} ({item['status']}: {item['summary'][:160]})" for item in report["results"]
                     if item["status"] in ("unavailable", "inconclusive")]
         say({"systemMessage": f"hipson: verification inconclusive in {seconds:.1f}s — " + "; ".join(problems[:4])})
         return 0
     counts = report["counts"]
-    unstable = [item["id"] for item in report["results"] if runner.UNSTABLE in item["summary"]]
     say({"systemMessage": f"hipson: {counts.get('passed', 0)} check(s) passed ({mode}, {seconds:.1f}s"
-                          + (", cached" if report.get("cached") else "") + ")"
-                          + (f"; {', '.join(unstable)} {runner.UNSTABLE}" if unstable else "")})
+                          + (", cached" if report.get("cached") else "") + ")"})
     return 0
 
 
@@ -302,7 +300,10 @@ def _hold_for_gaps(project: Path, base: str, report: dict[str, Any], state: dict
     remaining = deadline - time.monotonic()
     if seen["held"] or seen["tree"] == report["fingerprint"] or remaining < 10:
         return False
-    found = gaps.find(project, base, budget=min(GAP_SECONDS, remaining - 5), limit=GAP_PIECES, skip=set(seen["known"]))
+    try:
+        found = gaps.find(project, base, budget=min(GAP_SECONDS, remaining - 5), limit=GAP_PIECES, skip=set(seen["known"]))
+    except Exception:  # an extra question must not cost the user the result of the checks
+        return False
     seen["tree"] = report["fingerprint"]
     seen["known"] = (seen["known"] + [item["id"] for item in found["pieces"] if item["verdict"] == "noticed"])[-200:]
     chosen = gaps.unnoticed(found)

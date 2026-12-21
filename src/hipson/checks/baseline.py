@@ -42,9 +42,10 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hipson.checks import gitutil, parsers, regression, runner, toolchain
+from hipson.checks import codeintel, gitutil, parsers, regression, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status, quote
 from hipson.checks.planner import Plan
+from hipson.checks.profile import detect
 from hipson.redaction import redact_text
 
 SCHEMA = "hipson.baseline/1"
@@ -71,7 +72,8 @@ _ENVIRONMENT = re.compile(r"\b(ModuleNotFoundError|ImportError|FileNotFoundError
                           r"ConnectionRefusedError|TimeoutError)\b|fixture '[^']+' not found|unable to open database")
 
 _PROPERTY = re.compile(r"Falsifying example|Failing test case")
-_TIMING = re.compile(r"\bDeadlineExceeded\b|\bFlaky(Failure)?\b|Timeout >\d")
+_TIMING = re.compile(r"\bDeadlineExceeded\b|Unreliable test timings|Timeout >\d")
+_FLAKY = re.compile(r"\bFlaky(Failure)?\b")  # Hypothesis: failed once, then not. Only sometimes because of a time limit
 
 
 @dataclass
@@ -97,6 +99,7 @@ class Outcome:
     evidence: str = ""  # redacted: it is shown to the agent and cached
     digest: str = ""  # of the unredacted text, so two different secrets never look like the same failure
     examples: str = ""  # "" ordinary test, "yes" property test, "no" property test whose inputs cannot be listed
+    failures: int = 1  # a test can fail itself and again in the teardown of a fixture
 
 
 # ---------------------------------------------------------------------------- evidence
@@ -110,9 +113,10 @@ def normalize(text: str, *trees: Path | str) -> str:
     for root in sorted(roots, key=len, reverse=True):
         text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
     text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
-    text = re.sub(r"[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
+    if "pytest-of-" in text:  # tried once per word: from every character, a long word would take minutes
+        text = re.sub(r"(?<![^\s'\"])[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
     text = re.sub(r"^(?!E )([^\n:]+\.\w+):\d+(:\d+)?: ", r"\1: ", text, flags=re.MULTILINE)
-    text = re.sub(r"(\b[Ff]ile [^\n]+?, line )\d+", r"\1N", text)
+    text = re.sub(r"(\b[Ff]ile [^\n]{1,500}?, line )\d+", r"\1N", text)
     return "\n".join(line.rstrip() for line in text.strip().splitlines())
 
 
@@ -120,11 +124,11 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 
-def _brief(evidence: str) -> str:
-    """The most telling line of a failure: the last assertion/exception line, else the first line."""
+def _brief(evidence: str, known: str = "") -> str:
+    """The most telling line of a failure: the first assertion or exception line that `known` does not have."""
     marked = [line[1:].strip() for line in evidence.splitlines() if line.startswith("E ")]
     lines = [line for line in marked if line] or [line.strip() for line in evidence.splitlines() if line.strip()]
-    return lines[0][:200] if lines else ""
+    return next((line for line in lines if line not in known), lines[0])[:200] if lines else ""
 
 
 def _detail(evidence: str, limit: int = 900) -> str:
@@ -280,19 +284,20 @@ def _junit(path: Path, *trees: Path | str) -> dict[str, Outcome] | None:
     except (OSError, ElementTree.ParseError):
         return None
     found: dict[str, Outcome] = {}
-    for case in root.iter("testcase"):
+    failures: dict[str, list[str]] = {}
+    for case in root.iter("testcase"):  # a test that fails and has a teardown error is listed twice
         key = f"{case.get('classname', '')}::{case.get('name', '')}"
-        outcome = Outcome("passed")
+        found.setdefault(key, Outcome("passed"))
         for child in case:
             if child.tag in ("failure", "error"):
-                text = child.text or child.get("message") or ""  # the text repeats the message
-                raw = normalize(text, *trees)
-                outcome = Outcome("failed" if child.tag == "failure" else "error", redact_text(raw), _digest(raw))
-                break
-            if child.tag == "skipped":
-                outcome = Outcome("skipped")
-        if key not in found or found[key].status == "passed":  # a teardown error adds a second entry
-            found[key] = outcome
+                failures.setdefault(key, []).append(normalize(child.text or child.get("message") or "", *trees))
+                if found[key].status != "failed":
+                    found[key].status = "failed" if child.tag == "failure" else "error"
+            elif child.tag == "skipped" and key not in failures:
+                found[key].status = "skipped"
+    for key, texts in failures.items():
+        raw = "\n\n".join(texts)
+        found[key] = Outcome(found[key].status, redact_text(raw), _digest(raw), failures=len(texts))
     return found
 
 
@@ -461,7 +466,7 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
 
 
 def _matches_full_run(result: CheckResult, node: str, now: Outcome) -> bool:
-    """Whether the failure of the full run is the one the focused run reproduced: a new one could hide behind it.
+    """Whether everything the full run reported for a test is what the focused run reproduced: more could hide behind it.
 
     pytest shortens the message in its summary, so the parts it kept must appear, in order, in the full evidence.
     """
@@ -469,19 +474,31 @@ def _matches_full_run(result: CheckResult, node: str, now: Outcome) -> bool:
         return re.sub(r"\s+", "", re.sub(r"^E(\s|$)", "", text, flags=re.MULTILINE))
 
     evidence, name = flat(now.evidence), node.partition("::")[2] or node
-    message = next((item.message for item in result.diagnostics if item.node == node), "")
-    message = re.sub(rf"^(failed|error) {re.escape(name)}(: )?", "", message)
-    if not message:  # the test name left no room for it in the summary
-        return flat(_brief(now.evidence)) in flat(result.tail)
-    position = 0
-    for part in re.split(r"\.\.\.|\[REDACTED\]", message):
-        position = evidence.find(flat(part), position)
-        if position < 0:
-            return False
+    messages = [re.sub(rf"^(failed|error) {re.escape(name)}(: )?", "", item.message)
+                for item in result.diagnostics if item.node == node]
+    if len(messages) > now.failures:
+        return False
+    for message in messages:
+        if not message:  # the test name left no room for it in the summary
+            if flat(_brief(now.evidence)) not in flat(result.tail):
+                return False
+            continue
+        position = 0
+        for part in re.split(r"\.\.\.|\[REDACTED\]", message):
+            position = evidence.find(flat(part), position)
+            if position < 0:
+                return False
     function = name.rpartition("::")[2].partition("[")[0]
     examples = [item.message.partition(": ")[2] for item in result.diagnostics if item.tool == "hypothesis"]
     known = {redact_text(text)[:300] for text in parsers.hypothesis_examples(now.evidence)}
     return all(text[:300] in known for text in examples if text.startswith(f"{function}("))
+
+
+def _only_timed(result: CheckResult, node: str) -> bool:
+    """Whether a time limit is all that the full run reported for this test."""
+    messages = [found.message for found in result.diagnostics if found.node == node]
+    timings = "Unreliable test timings" in result.tail and "produces unreliable results" not in result.tail
+    return bool(messages) and all(_TIMING.search(text) or (timings and _FLAKY.search(text)) for text in messages)
 
 
 def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: Plan, tree: _BaseTree,
@@ -491,8 +508,8 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
 
     def item(node: str, verdict: str, reason: str, now: str = "", before: str = "") -> Item:
         command = " ".join(quote(part) for part in [*_pytest(spec), "-q", node])
-        return Item(check=spec.id, component=component, id=node, verdict=verdict, reason=reason, evidence=_brief(now),
-                    base_evidence=_brief(before) if before != now else "", command=command,
+        return Item(check=spec.id, component=component, id=node, verdict=verdict, reason=reason, evidence=_brief(now, before),
+                    base_evidence=_brief(before, now) if before != now else "", command=command,
                     detail=_detail(now) if verdict in (NEW, CHANGED, UNCERTAIN) else "", digest=_digest(now) if now else "")
 
     if regression.PROBE not in spec.env.get("PYTEST_PLUGINS", ""):
@@ -531,10 +548,10 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
                                            "listed, so a second defect is not excluded")
             elif now is not None and not _matches_full_run(result, node, now):
                 verdict, why = UNCERTAIN, "the base has the failure this test gives alone, but the full run gave another one"
-        timed = {found.node for found in result.diagnostics if _TIMING.search(found.message)}
         # Hypothesis reruns the input that was too slow; "unreliable" means it then finished in time
-        flickers = now is not None and "Unreliable test timings!" in now.evidence and "(1 sub-exception)" in now.evidence
-        slow = node in timed and now is not None and (now.status == "passed" or flickers)
+        flickers = now is not None and now.failures == 1 and "Unreliable test timings!" in now.evidence and (
+            "(1 sub-exception)" in now.evidence)
+        slow = now is not None and (now.status == "passed" or flickers) and _only_timed(result, node)
         if slow:
             verdict = UNCERTAIN
             why = "exceeded a time limit once and " + ("not when repeated" if flickers else "passes alone") + \
@@ -699,6 +716,13 @@ def _failure_digest(result: CheckResult, name: str = "") -> str:
     return _digest(normalize("\n".join(said or result.tail.splitlines()[-15:])))
 
 
+def _reached_tests(project: Path, edited: list[str]) -> set[str] | None:
+    """Test files that these files can influence through imports; None if that cannot be told (configuration, data)."""
+    if any(not path.endswith(".py") or PurePosixPath(path).name == "conftest.py" for path in edited):
+        return None
+    return {*edited, *codeintel.python_impact(project, detect(project), edited)["affected_tests"]}
+
+
 def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: float | None = None,
             dirty_at_start: list[str] | None = None) -> dict[str, Any]:
     """Attribute every failure of `report`. `dirty_at_start`: files already modified when the session began."""
@@ -712,7 +736,7 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
     blocker = ""
     if base is None:
         blocker = f"unknown base revision {plan.base}"
-    elif gitutil.run_git(project, "merge-base", "--is-ancestor", base, "HEAD").returncode != 0:
+    elif not gitutil.is_ancestor(project, base):
         blocker = "the base is not an ancestor of HEAD, so its code is not replayed"
     elif any(item["id"] == "integrity.tree" for item in report["results"]):
         blocker = "the working tree changed while the checks ran"
@@ -748,9 +772,13 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
         for item in items:
             item.verdict, item.reason = UNCERTAIN, "the working tree changed while the base was being compared"
     earlier = sorted(set(dirty_at_start or []) & set(plan.changed))
-    if earlier:
+    if earlier and any(item.verdict in (NEW, CHANGED) for item in items):
+        reached = _reached_tests(project, earlier)
         for item in items:
             if item.verdict in (NEW, CHANGED) and item.check != "integrity.guard":
+                path = (PurePosixPath(item.component) / item.id.partition("::")[0]).as_posix()
+                if item.check == "python.pytest" and reached is not None and path not in reached:
+                    continue
                 item.verdict = UNCERTAIN
                 item.reason += f"; {', '.join(earlier[:3])} already had uncommitted edits when the session began"
     tally = Counter(item.verdict for item in items)
@@ -762,8 +790,13 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
     else:
         verdict = UNCERTAIN if tally[UNCERTAIN] or not items else INHERITED
     return {"schema": SCHEMA, "base": pinned.base, "verdict": verdict, "counts": dict(tally),
-            "items": [{key: value for key, value in asdict(item).items() if value} for item in items],
+            "items": [_shown(item) for item in items],
             "retry": retry, "duration_ms": int((time.monotonic() - started) * 1000), "base_cached": bool(cache.hits and tree.path is None)}
+
+
+def _shown(item: Item) -> dict[str, Any]:
+    """An item as it is stored and shown: a parametrized test can carry a secret in its name."""
+    return {key: redact_text(value) if key in ("id", "command") else value for key, value in asdict(item).items() if value}
 
 
 def identity(comparison: dict[str, Any], *verdicts: str) -> str:

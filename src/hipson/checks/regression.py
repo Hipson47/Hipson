@@ -208,10 +208,21 @@ def is_node(node: str, root: Path) -> bool:
         return False
 
 
+def foreign_base(project: Path, base: str) -> str:
+    """Why code of this revision is not run: a branch that was never merged here may contain anything. "" if it is."""
+    if gitutil.is_ancestor(project, base):
+        return ""
+    common = gitutil.run_git(project, "merge-base", base, "HEAD").stdout.decode().strip()[:12]
+    return f"{base} is not part of the history of HEAD, so its code is not run" + (
+        f"; use the common ancestor: --base {common}" if common else "")
+
+
 def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, keep: bool = False) -> dict[str, Any]:
     project = project.resolve()
     if not gitutil.resolve_ref(project, base):
         return _report(Status.NOT_APPLICABLE, f"unknown base revision {base}", base, [], [])
+    if refused := foreign_base(project, base):
+        return _report(Status.INCONCLUSIVE, refused, base, [], [])
     changed = gitutil.changed_files(project, base)
     selected = list(tests) if tests else [path for path in changed if is_test_path(path) and (project / path).is_file()
                                           and PurePosixPath(path).name not in ("conftest.py", "__init__.py")]

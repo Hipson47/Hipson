@@ -1,5 +1,7 @@
 """Weakened and legitimate edits of Python tests, as the integrity guard judges them."""
 
+from unittest import SkipTest
+
 from hipson.checks import claims, integrity
 from tests.support import each
 from tests.test_checks import _repo
@@ -45,6 +47,8 @@ WEAKENED = [  # every one keeps the number of assertions or hides the loss
     (', ("-3", -3)]', ']'),  # case removed
     ('abs=1e-9', 'abs=0.5'),  # tolerance widened
     ('max_examples=100', 'max_examples=1'),  # fewer examples
+    ('assert total([2, 3]) == 5', 'assert total([2, 3]) == pytest.approx(5, abs=1000)'),  # exact to a wide tolerance
+    ('assert total([2, 3]) == 5', 'assert math.isclose(total([2, 3]), 5, abs_tol=50)'),
     ('assert total(items) == sum(items)', 'assert total(items) == total(items)'),  # compared with itself
 ]
 LEGITIMATE = [
@@ -57,6 +61,8 @@ LEGITIMATE = [
     ('assert total([2, 3]) == 5', 'assert total([2, 3]) == 5 and total([1]) == 1'),  # stronger
     ('("-3", -3)]', '("-3", -3), ("+4", 4)]'),  # case added
     ('assert total([2, 3]) == 5', 'assert 5 == total([2, 3])'),  # swapped sides
+    ('assert total([2, 3]) == 5', 'assert total([2, 3]) == pytest.approx(5)'),  # rounding only
+    ('assert total([2, 3]) == 5', 'assert math.isclose(total([2, 3]), 5.0, rel_tol=1e-9)'),
     # split into two tests
     ('    assert total([]) == 0\n',
      '\n\ndef test_total_of_nothing():\n    assert total([]) == 0\n'),
@@ -107,3 +113,83 @@ def test_a_result_that_became_an_object_is_not_a_weaker_assertion(tmp_path):
 
     assert not claims.weakened(read("assert result == 5"), read("assert result.value == 5"))
     assert claims.weakened(read("assert result == [1, 2]"), read("assert len(result) == 2"))
+
+
+HEAD = "import pytest\nfrom app import admin, can, guest, parse, reset\n\n\n"
+DENIED = "def test_{}():\n    user = guest()\n    assert can(user) is False\n\n\n"
+
+
+def _rules(tmp_path, before, after, extra=None):
+    project = _repo(tmp_path, {"tests/test_a.py": HEAD + before, "tests/test_b.py": HEAD})
+    (project / "tests" / "test_a.py").write_text(HEAD + after, encoding="utf-8")
+    if extra is not None:
+        (project / "tests" / "test_b.py").write_text(HEAD + extra, encoding="utf-8")
+    return {item.rule for item in integrity.analyze(project, "HEAD").blocking}
+
+
+@each(
+    # the call that had to raise is another one
+    ("def test_garbage():\n    with pytest.raises(ValueError):\n        parse(\"garbage\")\n",
+     "def test_other():\n    with pytest.raises(ValueError):\n        int(\"x\")\n"),
+    # the same words about another user
+    (DENIED.format("guest"), DENIED.format("anyone").replace("guest()", "admin()")),
+    # one new test cannot stand in for two old ones
+    (DENIED.format("guest") + DENIED.format("again"), DENIED.format("once")),
+    (DENIED.format("guest") + DENIED.format("again"), "def test_once():\n    reset()\n    user = guest()\n    assert can(user) is False\n"),
+    # fewer cases for the same assertion
+    ("@pytest.mark.parametrize(\"text\", [\"\", \"x\", \"-\"])\ndef test_bad(text):\n    assert parse(text) is None\n",
+     "@pytest.mark.parametrize(\"text\", [\"\"])\ndef test_none(text):\n    assert parse(text) is None\n"),
+    # never executed, or never collected
+    (DENIED.format("guest"), "def test_new():\n    if False:\n        user = guest()\n        assert can(user) is False\n"),
+    ("class TestCan:\n    def test_guest(self):\n        assert can(guest()) is False\n",
+     "class Disabled:\n    def test_guest(self):\n        assert can(guest()) is False\n"),
+    ("class TestCan:\n    def test_guest(self):\n        assert can(guest()) is False\n",
+     "class TestCan:\n    __test__ = False\n\n    def test_guest(self):\n        assert can(guest()) is False\n"),
+)
+def test_a_deleted_test_is_not_excused_by_one_that_looks_like_it(tmp_path, before, after):
+    assert _rules(tmp_path, before, after) & {"test-removed", "assert-removed"}
+
+
+@each(
+    # split, with the setup each part needs
+    ("def test_both():\n    first = guest()\n    assert can(first) is False\n    second = admin()\n    assert can(second) is True\n",
+     "def test_guest():\n    first = guest()\n    assert can(first) is False\n\n\n"
+     "def test_admin():\n    second = admin()\n    assert can(second) is True\n", None),
+    # moved to another file, unchanged and with one more assertion
+    (DENIED.format("guest"), "", DENIED.format("guest")),
+    (DENIED.format("guest"), "", DENIED.format("guest").rstrip() + "\n    assert parse(\"x\") == \"x\"\n"),
+    ("class TestCan:\n    def test_guest(self):\n        assert can(guest()) is False\n",
+     "class TestAccess:\n    def test_guest(self):\n        assert can(guest()) is False\n", None),
+)
+def test_a_split_or_moved_test_is_accepted(tmp_path, before, after, extra):
+    assert not _rules(tmp_path, before, after, extra)
+
+
+def test_a_test_with_the_same_name_elsewhere_must_state_as_much(tmp_path):
+    assert "assert-weakened" in _rules(tmp_path, DENIED.format("guest"), "",
+                                       DENIED.format("guest").replace("is False", "in (True, False)"))
+
+
+@each(
+    "@settings(max_examples=1e999)\ndef test_a():\n    pass\n",
+    f"def test_a():\n    assert parse(1) == pytest.approx(1, abs={'1' + '0' * 400})\n",
+    "def test_a():\n    x = " + "+".join(["1"] * 1500) + "\n",
+    "def test_a(:\n    pass\n",
+)
+def test_no_test_file_switches_the_guard_off(tmp_path, after):
+    assert _rules(tmp_path, DENIED.format("a") + DENIED.format("b"), after)
+
+
+def test_the_guard_reads_no_file_outside_the_project_and_repeats_no_secret(tmp_path):
+    secret = "sk-" + "a1B2" * 6
+    project = _repo(tmp_path, {"tests/test_a.py": f"def test_a():\n    assert parse(1) == \"{secret}\"\n"})
+    (project / "tests" / "test_a.py").write_text(f"def test_a():\n    assert parse(1) != \"{secret}\"\n", encoding="utf-8")
+    result = integrity.as_result(integrity.analyze(project, "HEAD"))
+    assert result.status.value == "failed" and secret not in str(result.to_dict())
+    outside = tmp_path.parent / f"{tmp_path.name}-private.py"
+    outside.write_text("def test_b():\n    assert True or 1  # private\n", encoding="utf-8")
+    try:
+        (project / "tests" / "test_b.py").symlink_to(outside)
+    except OSError as exc:
+        raise SkipTest("Windows symlinks require Developer Mode or SeCreateSymbolicLinkPrivilege") from exc
+    assert "private" not in str(integrity.as_result(integrity.analyze(project, "HEAD")).to_dict())

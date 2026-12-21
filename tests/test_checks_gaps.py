@@ -1,12 +1,13 @@
 """Unverified parts of a change (`hipson prove --gaps`), on disposable projects under tmp_path."""
 
+import json
 import re
 from unittest import SkipTest
 from unittest.mock import patch
 
 from hipson.checks import cli, gaps, gitutil, parsers, regression, runner
 from tests.support import each
-from tests.test_checks import _repo
+from tests.test_checks import _commit, _git, _repo
 from tests.test_checks_baseline import FILES, _edit, _hook, _project_python
 
 NOTES = '''"""A small note store. Notes are never lost when a tag is removed, and listings are ordered by title."""
@@ -279,3 +280,95 @@ def test_an_effect_the_base_already_had_is_not_an_addition(tmp_path):
 )
 def test_a_counterexample_over_several_lines_is_read_whole(_tmp_path, output):
     assert [text.replace(" ", "") for text in parsers.hypothesis_examples(output)] == ["test_x(rows=[('a','x',)],)"]
+
+
+# ---------------------------------------------------------------- findings of the review on 2026-12-22
+
+ACCESS = """def login_required(function):
+    def checked(user):
+        if not user:
+            raise PermissionError("log in first")
+        return function(user)
+    return checked
+
+
+@login_required
+def secret(user):
+    return 42
+
+
+def page(items, limit=10):
+    return items[:limit]
+
+
+def label(value):
+    return "v" + str(value)
+"""
+TEST_ACCESS = """from shop import access
+
+
+def test_all():
+    assert access.secret("bob") == 42
+    assert access.page([1, 2]) == [1, 2]
+    assert access.label(1) == "v1"
+"""
+
+
+@_project_python
+def test_a_removed_decorator_and_a_changed_default_are_changes_of_behaviour(tmp_path):
+    project = _repo(tmp_path, {**GREEN, "shop/access.py": ACCESS, "tests/test_access.py": TEST_ACCESS})
+    _edit(project, "shop/access.py", "@login_required\ndef secret", "def secret")
+    _edit(project, "shop/access.py", "limit=10", "limit=10000")
+    _edit(project, "shop/access.py", "\"v\" + str(value)", "f\"v{value}\"")
+    removed = [line for item in gaps.unnoticed(gaps.find(project)) for line in item["removed"]]
+    assert "@login_required" in removed and "def page(items, limit=10):" in removed
+
+
+@_project_python
+def test_pieces_beyond_the_limit_are_not_reported_as_verified(tmp_path):
+    project = _repo(tmp_path, {**GREEN, "shop/access.py": ACCESS, "tests/test_access.py": TEST_ACCESS})
+    _edit(project, "shop/access.py", "return 42", "return 43")
+    _edit(project, "tests/test_access.py", "== 42", "== 43")
+    _edit(project, "shop/access.py", "\"v\" + str(value)", "\"w\" + str(value)")
+    _edit(project, "tests/test_access.py", "\"v1\"", "\"w1\"")
+    assert gaps.find(project)["status"] == "passed"
+    report = gaps.find(project, limit=1)
+    assert report["status"] == "inconclusive" and "1 not run" in report["summary"], report["summary"]
+
+
+@_project_python
+def test_the_same_edit_in_two_places_has_two_ids_and_a_commit_does_not_resolve_it(tmp_path):
+    source = "def save_a(db):\n    return \"a\"\n\n\ndef save_b(db):\n    return \"b\"\n"
+    tests = ("from shop.saves import save_a, save_b\n\n\nclass DB:\n    count = 0\n\n    def commit(self):\n"
+             "        self.count += 1\n\n\ndef test_a():\n    db = DB()\n    save_a(db)\n    assert db.count == 1\n\n\n"
+             "def test_b():\n    assert save_b(DB()) == \"b\"\n")
+    project = _repo(tmp_path, {**GREEN, "shop/saves.py": source, "tests/test_saves.py": tests})
+    (project / "shop" / "saves.py").write_text(source.replace("(db):\n", "(db):\n    db.commit()\n"), encoding="utf-8")
+    found = gaps.find(project)["pieces"]
+    assert len({item["id"] for item in found}) == len(found) == 2
+    untested = next(item["id"] for item in found if item["verdict"] == "unnoticed")
+    assert gaps.prove_gap(project, untested, ["tests/test_saves.py"])["verdict"] == "not-detected"
+    _commit(project)
+    assert gaps.prove_gap(project, untested, ["tests/test_saves.py"])["verdict"] == "not-detected"
+
+
+@_project_python
+def test_code_of_a_branch_that_was_never_merged_is_not_run(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    marker = tmp_path / "marker"
+    _git(project, "checkout", "-qb", "other")
+    (project / "conftest.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    _commit(project)
+    _git(project, "checkout", "-q", "-")
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper().strip()")
+    for report in (regression.prove(project, "other", ["tests/test_stock.py"]), gaps.find(project, "other"),
+                   gaps.prove_gap(project, "g1", ["tests/test_stock.py"], "other")):
+        assert report["status"] == "inconclusive" and "not part of the history" in report["summary"]
+    assert not marker.exists()
+
+
+def test_a_key_is_redacted_before_the_text_is_cut(tmp_path):
+    key = ["-----BEGIN PRIVATE KEY-----", *[f"MIIE{number:02}abcdefghijkl" for number in range(60)], "-----END PRIVATE KEY-----"]
+    piece = gaps.Piece("a.py", 1, "undo", "logic", key, key, "")
+    assert "MIIE" not in json.dumps(piece.public())
+    assert "MIIE" not in runner._tail("\n".join(key)) and "correct" not in runner._tail("password=\"correct" + " horse" * 90 + "\"")

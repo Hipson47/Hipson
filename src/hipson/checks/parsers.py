@@ -43,7 +43,7 @@ _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)
 # One line, or a call spread over lines that closes at the indentation it started with.
 _HYPOTHESIS_EXAMPLE = re.compile(
     r"^(?P<margin>E?[ \t|]*)(?:Falsifying (?:explicit )?example|Failing test case): "
-    r"(?P<example>[^\n]*\(\n(?:.*?\n)?(?P=margin)\)|[^\n]*?\([^\n]*\))", re.DOTALL | re.MULTILINE)
+    r"(?P<example>[^\n]*\(\n(?:.{0,4000}?\n)?(?P=margin)\)|[^\n(]*\([^\n]*\))", re.DOTALL | re.MULTILINE)
 
 
 def hypothesis_examples(output: str) -> list[str]:

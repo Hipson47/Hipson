@@ -25,7 +25,8 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from queue import SimpleQueue
@@ -72,15 +73,11 @@ class Piece:
     detail: str = ""
     tests: list[str] = field(default_factory=list)
 
-    def __post_init__(self) -> None:
-        text = "\0".join([self.path, self.kind, *self.added, "\1", *self.removed])
-        self.id = "g" + hashlib.sha256(text.encode()).hexdigest()[:6]
-
     def public(self) -> dict[str, Any]:
         return {"id": self.id, "path": self.path, "line": self.line, "kind": self.kind, "category": self.category,
-                "size": max(1, len(self.added)), "added": redact_text("\n".join(self.added[:8])).splitlines(),
-                "removed": redact_text("\n".join(self.removed[:8])).splitlines(), "verdict": self.verdict, "detail": self.detail,
-                "tests": self.tests[:10]}
+                "size": max(1, len(self.added)), "added": redact_text("\n".join(self.added)).splitlines()[:8],
+                "removed": redact_text("\n".join(self.removed)).splitlines()[:8], "verdict": self.verdict,
+                "detail": self.detail, "tests": self.tests[:10]}
 
 
 # ---------------------------------------------------------------------------- finding the pieces
@@ -116,7 +113,7 @@ def _compiled(text: str) -> CodeType | None:
         tree = ast.fix_missing_locations(_Meaning().visit(ast.parse(text)))
         code = compile(tree, "<change>", "exec", dont_inherit=True, optimize=0)
         return code if isinstance(code, CodeType) else None
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
 
@@ -155,10 +152,32 @@ def _functions(text: str) -> dict[str, tuple[int, int, tuple[Any, ...]]]:
     return {name: value for name, value in found.items() if name not in repeated}
 
 
+def _definitions(text: str) -> Iterator[tuple[str, Any]]:
+    """(qualified name, node) of every function and class."""
+    def walk(node: ast.AST, prefix: str) -> Iterator[tuple[str, Any]]:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                yield prefix + child.name, child
+                yield from walk(child, f"{prefix}{child.name}." + ("" if isinstance(child, ast.ClassDef) else "<locals>."))
+            elif isinstance(child, ast.stmt | ast.ExceptHandler | ast.match_case):
+                yield from walk(child, prefix)
+
+    return walk(ast.parse(text), "")
+
+
+def _surface(text: str) -> dict[str, tuple[str, ...]]:
+    """What a definition evaluates outside its body: decorators and default values."""
+    return {name: tuple(ast.unparse(item) if item else "" for item in [*node.decorator_list, *node.args.defaults,
+                                                                       *node.args.kw_defaults])
+            for name, node in _definitions(text) if not isinstance(node, ast.ClassDef)}
+
+
 def _only_renames(old: str, new: str) -> Callable[[Any], bool]:
     """Tells whether a diff block lies inside a function that behaves as before (for example a renamed variable)."""
     before, after = _functions(old), _functions(new)
-    same = [(before[name][:2], after[name][:2]) for name in before.keys() & after.keys() if before[name][2] == after[name][2]]
+    outside = (_surface(old), _surface(new)) if before and after else ({}, {})
+    same = [(before[name][:2], after[name][:2]) for name in before.keys() & after.keys()
+            if before[name][2] == after[name][2] and outside[0].get(name) == outside[1].get(name)]
 
     def inside(code: Any) -> bool:
         _tag, i1, i2, j1, j2 = code
@@ -280,7 +299,9 @@ def _drop_pieces(path: str, new: str, added_lines: dict[int, str]) -> list[Piece
         start = min([node.lineno, *[item.lineno for item in getattr(node, "decorator_list", [])]])
         end = node.end_lineno or node.lineno
         indent = re.match(r"\s*", lines[start - 1])
-        mutated = "".join([*lines[:start - 1], (indent.group(0) if indent else "") + "pass\n", *lines[end:]])
+        mutated = "".join([*lines[:start - 1], *lines[end:]])  # the same text as undoing it, if that is the whole block
+        if _compiled(mutated) is None:  # the only statement of its block
+            mutated = "".join([*lines[:start - 1], (indent.group(0) if indent else "") + "pass\n", *lines[end:]])
         if _meaning(mutated) not in (None, _meaning(new)):
             found.append(Piece(path, start, "drop", category, [line.rstrip() for line in lines[start - 1:end]], [], mutated))
 
@@ -321,6 +342,20 @@ def _drop_pieces(path: str, new: str, added_lines: dict[int, str]) -> list[Piece
     return found
 
 
+def _identify(source: str, found: list[Piece]) -> None:
+    """Ids that stay the same while other code moves, and differ for the same edit made in two places."""
+    try:
+        spans = [(node.lineno, node.end_lineno or node.lineno, name) for name, node in _definitions(source)]
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        spans = []
+    seen: Counter[str] = Counter()
+    for item in sorted(found, key=lambda piece: piece.line):
+        inside = max((span for span in spans if span[0] <= item.line <= span[1]), default=(0, 0, ""))[2]
+        text = "\0".join([item.path, item.kind, inside, *item.added, "\1", *item.removed])
+        seen[text] += 1
+        item.id = "g" + hashlib.sha256(f"{text}\0{seen[text]}".encode("utf-8", "replace")).hexdigest()[:6]
+
+
 def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
     """Every separable piece of the change in Python source files, most telling first."""
     found: list[Piece] = []
@@ -342,9 +377,10 @@ def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
             tag, i1, i2, j1, j2 = code
             if tag != "equal" and not unchanged(code):
                 added.update(dict.fromkeys(range(j1 + 1, j2 + 1), "\n".join(before[i1:i2])))
-        if old is not None:
-            found += _undo_pieces(path, old, new)
-        found += _drop_pieces(path, new, added)
+        fresh = _undo_pieces(path, old, new) if old is not None else []
+        fresh += _drop_pieces(path, new, added)
+        _identify(new, fresh)
+        found += fresh
     unique: dict[str, Piece] = {}
     for item in found:
         unique.setdefault(item.path + "\0" + item.mutated, item)
@@ -444,6 +480,8 @@ def find(project: Path, base: str = "HEAD", *, budget: float = 90, limit: int = 
     resolved = gitutil.resolve_ref(project, base)
     if resolved is None:
         return _report(Status.NOT_APPLICABLE, f"unknown base revision {base}", base, [], started)
+    if refused := regression.foreign_base(project, resolved):
+        return _report(Status.INCONCLUSIVE, refused, base, [], started)
     changed = gitutil.changed_files(project, resolved)
     found = [item for item in pieces(project, resolved, changed) if item.id not in (skip or set())]
     if not found:
@@ -507,7 +545,7 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
             elif run.code is None:
                 item.detail = "the tests did not finish" if deadline - time.monotonic() <= 1 else "no test runner"
             elif _only_timing(run):
-                item.detail = "only a time limit failed without it"
+                item.detail = "only a time limit or an unstable test failed without it"
             elif regression.interface_only(run):
                 item.verdict, item.detail = "dependent", "the rest of the change needs it, so it cannot be judged alone"
             else:
@@ -542,10 +580,12 @@ def _summarize(found: list[Piece], limit: int, problem: str) -> tuple[Status, st
     missed = unnoticed({"pieces": [item.public() for item in found]})
     noticed = sum(item.verdict == "noticed" for item in found)
     unjudged = sum(item.verdict in ("dependent", "not-run") for item in found)
-    tail = f"{noticed} noticed" + (f", {unjudged} not judged" if unjudged else "") + (f"; {problem}" if problem else "")
+    beyond = max(len(found) - limit, 0)
+    tail = f"{noticed} noticed" + (f", {unjudged - beyond} not judged" if unjudged > beyond else "") + (
+        f", {beyond} not run: only {limit} pieces are tried at a time" if beyond else "") + (f"; {problem}" if problem else "")
     if missed:
         return Status.INCONCLUSIVE, f"no test notices {len(missed)} of {len(found)} pieces of this change ({tail})"
-    if noticed and not problem and all(item.verdict != "not-run" for item in found[:limit]):
+    if noticed and not problem and all(item.verdict != "not-run" for item in found):
         return Status.PASSED, f"the tests notice every piece that can be judged alone ({tail})"
     return Status.INCONCLUSIVE, f"the change could not be judged ({tail})"
 
@@ -594,7 +634,10 @@ def render(report: dict[str, Any], command: str = "hipson", *, limit: int = 5) -
 # ---------------------------------------------------------------------------- does this test close the gap?
 
 def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, timeout: float = 600) -> dict[str, Any]:
-    """Run `tests` with and without one piece of the change."""
+    """Run `tests` with and without one piece of the change.
+
+    Unless another base is named, the change is the one that listed the piece: committing it does not remove it.
+    """
     project = project.resolve()
 
     def result(status: Status, verdict: str, summary: str, **extra: Any) -> dict[str, Any]:
@@ -602,10 +645,15 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
                 "tests": tests, **extra}
 
     try:
-        stored = json.loads((gitutil.state_dir(project) / STATE_FILE).read_text(encoding="utf-8"))["pieces"].get(gap)
-    except (OSError, ValueError, KeyError, AttributeError):
+        listed = json.loads((gitutil.state_dir(project) / STATE_FILE).read_text(encoding="utf-8"))
+        stored = listed["pieces"].get(gap)
+        if stored and base == "HEAD" and gitutil.resolve_ref(project, str(listed["base"])):
+            base = str(listed["base"])
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
         stored = None
     resolved = gitutil.resolve_ref(project, base)
+    if resolved and (refused := regression.foreign_base(project, resolved)):
+        return result(Status.INCONCLUSIVE, "not-run", refused)
     changed = gitutil.changed_files(project, resolved) if resolved else []
     live = next((item for item in pieces(project, resolved, changed) if item.id == gap), None) if resolved else None
     path = live.path if live else (stored or {}).get("path", "")

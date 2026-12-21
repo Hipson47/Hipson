@@ -107,7 +107,7 @@ def diff_text(project: Path, base: str = "HEAD", *, context: int = 0) -> str:
     for name in untracked(project):
         path = project / name
         try:
-            data = path.read_bytes()
+            data = path.read_bytes() if is_inside(project, name) else b"\0"
         except OSError:
             continue
         if b"\0" in data[:8000] or len(data) > 2_000_000:
@@ -117,6 +117,25 @@ def diff_text(project: Path, base: str = "HEAD", *, context: int = 0) -> str:
         parts.append(f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n"
                      f"@@ -0,0 +1,{len(lines)} @@\n{body}\n")
     return "".join(parts)
+
+
+def is_inside(project: Path, path: str) -> bool:
+    """False for a link, and for a file reached through one that leads out of the project."""
+    target = project / path
+    return not target.is_symlink() and target.resolve().is_relative_to(project.resolve())
+
+
+def read_text(project: Path, path: str) -> str | None:
+    """Current content of a project file; None if it is missing or lies outside the project."""
+    target = project / path
+    if not is_inside(project, path) or not target.is_file():
+        return None
+    return target.read_text(encoding="utf-8", errors="replace")
+
+
+def is_ancestor(project: Path, ref: str) -> bool:
+    """Whether `ref` is part of the history of HEAD, so its code has already been in this working tree."""
+    return run_git(project, "merge-base", "--is-ancestor", ref, "HEAD").returncode == 0
 
 
 def show(project: Path, ref: str, path: str) -> str | None:
