@@ -188,3 +188,20 @@ def test_disable_after_enable_leaves_the_project_as_it_was(tmp_path):
     _edit(project, ".mcp.json", '"mcpServers": {', '"mcpServers": {\n    "mine": {"command": "x"},')
     activate.disable(project)
     assert json.loads((project / ".mcp.json").read_text(encoding="utf-8")) == {"mcpServers": {"mine": {"command": "x"}}}
+
+
+def test_structural_search_finds_the_tool_installed_beside_hipson(tmp_path):
+    from hipson.checks import codeintel, toolchain
+
+    names = ("ast-grep.exe",) if sys.platform == "win32" else ("ast-grep",)
+    for name in ("python", *names):
+        (tmp_path / name).write_text("", encoding="utf-8")
+        (tmp_path / name).chmod(0o755)
+    with patch.object(toolchain, "find_executable", lambda *args: None), patch.object(sys, "executable", str(tmp_path / "python")):
+        assert codeintel.ast_grep(tmp_path) == str(tmp_path / names[0])
+        (tmp_path / names[0]).unlink()
+        try:
+            codeintel.ast_grep(tmp_path)
+        except codeintel.Unavailable:
+            return
+    raise AssertionError("a missing tool must stay unavailable")
