@@ -14,6 +14,7 @@ editable install of the current tree cannot silently make the "base" run test th
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ from hipson.checks.model import CheckResult, Diagnostic, Status
 from hipson.checks.profile import Component, detect, is_test_path
 
 TIMEOUT = 900
+PROBE = "hipson_pytest_probe"
+PROBE_DIR = Path(__file__).with_name("pytest_probe")
 _FAILED_NODE = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
 _PASSED_NODE = re.compile(r"^PASSED (\S+)", re.MULTILINE)
 _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) \S+.*$", re.MULTILINE)
@@ -50,6 +53,7 @@ class Run:
     output: str
     failed: list[str] = field(default_factory=list)
     passed: list[str] = field(default_factory=list)
+    foreign: str = ""  # a module that came from the current tree although a copy was to be tested
 
 
 def extract_base(project: Path, base: str, destination: Path) -> None:
@@ -60,8 +64,11 @@ def extract_base(project: Path, base: str, destination: Path) -> None:
         # Without extraction filters a crafted repository (absolute paths, links out of the tree) could write
         # outside the scratch directory, so the proof is refused rather than run unsafely.
         raise RuntimeError("regression proofs need Python >= 3.11.4 (safe tar extraction filters)")
-    with tarfile.open(fileobj=io.BytesIO(completed.stdout), mode="r:") as archive:
-        archive.extractall(destination, filter="data")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(completed.stdout), mode="r:") as archive:
+            archive.extractall(destination, filter="data")
+    except tarfile.TarError as exc:  # for example a committed link that points out of the tree
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def component_for(path: str, components: list[Component]) -> Component | None:
@@ -81,9 +88,12 @@ def command(component: Component, project: Path, tree: Path, tests: list[str]) -
     env: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1", "CI": "1", "NO_COLOR": "1"}
     if component.ecosystem == "python":
         python = toolchain.python_for(project / component.root, project) or ["python3"]
-        paths = [str(base / "src"), str(base)] if (base / "src").is_dir() else [str(base)]
-        env["PYTHONPATH"] = os.pathsep.join(paths)
-        return [*python, "-m", "pytest", "-q", "--tb=line", "-rfEp", "--color=no", "-p", "no:cacheprovider",
+        paths = import_paths(python, project, tree, component.root)
+        env["PYTHONPATH"] = os.pathsep.join([*paths, str(PROBE_DIR)])
+        if tree != project:
+            env |= {"PYTEST_PLUGINS": PROBE, "HIPSON_PROBE_FOREIGN": str(project), "HIPSON_PROBE_TREE": str(tree)}
+        alone = ["-n0"] if toolchain.python_modules(tuple(python), ("xdist",), str(project))["xdist"] else []
+        return [*python, "-m", "pytest", "-q", "--tb=line", "-rfEp", "--color=no", "-p", "no:cacheprovider", *alone,
                 *relative], env
     if component.ecosystem == "node":
         deps = set(component.tools.get("deps", []))
@@ -104,12 +114,40 @@ def command(component: Component, project: Path, tree: Path, tests: list[str]) -
 def run(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = TIMEOUT) -> Run:
     from hipson.checks.runner import run_process
 
-    full_env = {**os.environ, **env}
-    code, output, error = run_process(argv, cwd=str(cwd), timeout=timeout, env=full_env)
+    full_env = {"PYTHONIOENCODING": "utf-8", **os.environ, **env}
+    with tempfile.TemporaryDirectory(prefix="hipson-run-") as directory:
+        report = Path(directory) / "probe.json"
+        if env.get("PYTEST_PLUGINS") == PROBE:
+            full_env["HIPSON_PROBE_OUT"] = str(report)
+        code, output, error = run_process(argv, cwd=str(cwd), timeout=timeout, env=full_env)
+        foreign = str(probe_report(report).get("foreign", ""))
     if error == "missing":
         return Run(code=None, output=output)
     return Run(code=code, output=output, failed=sorted(set(_FAILED_NODE.findall(output))),
-               passed=sorted(set(_PASSED_NODE.findall(output))))
+               passed=sorted(set(_PASSED_NODE.findall(output))), foreign=foreign)
+
+
+def probe_report(path: Path) -> dict[str, Any]:
+    """What the pytest plugin wrote, or {} when it did not get that far."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def import_paths(python: list[str], project: Path, tree: Path, component: str) -> list[str]:
+    """Import roots inside `tree`: the component, its `src`, and whatever an editable install of the project adds."""
+    root = tree / component
+    found = [path for path in (root / "src", root) if path.is_dir()]
+    here = project.resolve()
+    for entry in toolchain.python_paths(tuple(python), str(here)):
+        path = Path(entry).resolve()
+        if path.is_relative_to(here) and not {"site-packages", ".venv", "venv"} & set(path.relative_to(here).parts):
+            moved = tree / path.relative_to(here)
+            if moved.is_dir() and moved not in found:
+                found.append(moved)
+    return [str(path) for path in found]
 
 
 def link_environments(project: Path, tree: Path, components: set[str]) -> None:
@@ -152,6 +190,22 @@ def probe_imports(python: list[str], base: Path, tree: Path) -> str:
 def _test_file(test: str) -> str:
     """The file of a test selector: pytest node ids (`tests/test_x.py::test_y[case]`) name a test in a file."""
     return test.split("::", 1)[0]
+
+
+def is_node(node: str, root: Path) -> bool:
+    """Whether text found in test output really selects a test below `root`.
+
+    Anything a test prints can look like pytest's summary. Such text must never become a pytest option or a path
+    outside the project.
+    """
+    path = _test_file(node)
+    if not path or node.startswith("-") or "\0" in node or not path.endswith(".py"):
+        return False
+    try:
+        target = (root / path).resolve()
+        return target.is_file() and target.is_relative_to(root.resolve())
+    except OSError:
+        return False
 
 
 def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, keep: bool = False) -> dict[str, Any]:
@@ -238,6 +292,8 @@ def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv:
                             "current_exit": current_run.code, "base_failed": base_run.failed[:20]}
     if base_run.code is None or current_run.code is None:
         item.update(verdict="inconclusive", detail=f"test runner not available ({argv[0]})")
+    elif base_run.foreign:
+        item.update(verdict="inconclusive", detail=f"base run imported {base_run.foreign} (outside the base copy)")
     elif current_run.code != 0 and base_run.code == 0:
         item.update(verdict="regression", current_failed=current_run.failed[:20],
                     detail="the tests pass on the base and fail now: if they state what you want, this change breaks it")

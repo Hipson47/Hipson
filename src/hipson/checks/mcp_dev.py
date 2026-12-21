@@ -98,6 +98,7 @@ def call(name: str, arguments: dict[str, Any], project: Path) -> dict[str, Any]:
         mode = str(arguments.get("mode") or "standard")
         plan, _ = build_check_plan(project, mode, base, _strings(arguments.get("only"), "only") or None)
         compare = bool(arguments.get("baseline"))
+        plan = baseline.prepare(plan) if compare else plan
         report = runner.run_plan(plan, project, keep_going=bool(arguments.get("keep_going")) or compare, reuse=True)
         header = f"status: {report['status']} ({mode}; {json.dumps(report['counts'])}; {report['duration_ms']} ms)"
         if compare and report["status"] == "failed":

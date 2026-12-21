@@ -11,12 +11,17 @@ touched) and the failures are compared one by one:
 - uncertain: anything else (no time, missing tool, changed test or configuration, unstable result, base copy
   that cannot run the test). An uncertain failure is never presented as inherited.
 
-Identity is the check, the component and the test or diagnostic. Evidence is the failure text with only the tree
-location, addresses, durations and line numbers removed. A matching name, file or exit code is never enough.
+Identity is the check, the component and the test or diagnostic. Evidence is the complete failure text (pytest's
+shortening switched off) with only the tree location, object addresses and traceback line numbers removed. A matching
+name, file or exit code is never enough, and all of a run's failure must be explained by its failing tests.
 
-pytest failures are compared through matched runs: the same selection, seed and flags in both trees. Other tools
-are replayed as they were run and compared by diagnostic. An inherited failure keeps the report FAILED: this
-module changes who a failure is attributed to, never whether it is a failure.
+pytest failures are compared through matched runs: the same selection, seed and flags in both trees. Linters and type
+checkers are replayed as they were run and compared by diagnostic. Other tools only name what failed, not how, so
+their old failures are uncertain. An inherited failure keeps the report FAILED: this module changes who a failure is
+attributed to, never whether it is a failure.
+
+What this cannot see: a test that fails for an old reason is blind to anything new that produces the very same
+failure. The report says so next to every inherited failure.
 """
 
 from __future__ import annotations
@@ -38,14 +43,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from hipson.checks import gitutil, regression, runner, toolchain
-from hipson.checks.model import CheckResult, CheckSpec, Status, quote
+from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status, quote
 from hipson.checks.planner import Plan
+from hipson.redaction import redact_text
 
 SCHEMA = "hipson.baseline/1"
 CACHE_FILE = "baseline.json"
 CACHE_LIMIT = 40
 CACHE_SECONDS = 3600  # a base result can also depend on the clock or a service
 MAX_NODES = 40  # above this the change (or the environment) broke the suite broadly; replaying it all says little
+STATIC = ("ruff", "mypy", "pyright", "tsc", "eslint")  # their diagnostics state the whole finding
+OUTSIDE = "hipson: this run also failed outside its tests: "
 RELATIVE = ("integrity", "openapi-diff", "schemathesis-rejects")  # these already report only what the change did
 NEW, CHANGED, INHERITED, UNCERTAIN = "new", "changed", "inherited", "uncertain"
 
@@ -62,6 +70,7 @@ _PYPROJECT_TABLES = (("project", "dependencies"), ("project", "optional-dependen
 _ENVIRONMENT = re.compile(r"\b(ModuleNotFoundError|ImportError|FileNotFoundError|PermissionError|ConnectionError|"
                           r"ConnectionRefusedError|TimeoutError)\b|fixture '[^']+' not found|unable to open database")
 
+_PROPERTY = re.compile(r"Falsifying example|Failing test case")
 _TIMING = re.compile(r"\bDeadlineExceeded\b|\bFlaky(Failure)?\b|Timeout >\d")
 
 
@@ -76,6 +85,7 @@ class Item:
     base_evidence: str = ""
     command: str = ""
     detail: str = ""
+    digest: str = ""  # of the whole evidence: tells two sets of failures apart
     timing: bool = False  # only a time limit was exceeded, and not when run alone: shown, but not worth a retry
 
 
@@ -84,23 +94,30 @@ class Outcome:
     """What one test did in one run: passed, failed, error or skipped, with normalized failure text."""
 
     status: str
-    evidence: str = ""
+    evidence: str = ""  # redacted: it is shown to the agent and cached
+    digest: str = ""  # of the unredacted text, so two different secrets never look like the same failure
     examples: str = ""  # "" ordinary test, "yes" property test, "no" property test whose inputs cannot be listed
 
 
 # ---------------------------------------------------------------------------- evidence
 
 def normalize(text: str, *trees: Path | str) -> str:
-    """Remove only what differs between two runs of the same failure in two places."""
+    """Remove only what differs between two runs of the same failure in two places.
+
+    Values must survive: a duration, a hexadecimal number or "line 7" in a message may be the difference that matters.
+    """
     roots = {str(path) for tree in trees for path in (tree, os.path.realpath(tree))}
     for root in sorted(roots, key=len, reverse=True):
         text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
-    text = re.sub(r"\b0x[0-9a-fA-F]{6,}\b", "0x..", text)
-    text = re.sub(r"(/[\w.-]+)*/pytest-of-[^/\s]+/pytest-\d+", "<tmp>", text)
-    text = re.sub(r"^(\S+?\.\w+):\d+(:\d+)?: ", r"\1: ", text, flags=re.MULTILINE)
-    text = re.sub(r"\bline \d+\b", "line N", text)
-    text = re.sub(r"\bin \d+(\.\d+)?m?s\b", "in Ts", text)
+    text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
+    text = re.sub(r"[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
+    text = re.sub(r"^(?!E )([^\n:]+\.\w+):\d+(:\d+)?: ", r"\1: ", text, flags=re.MULTILINE)
+    text = re.sub(r"(\b[Ff]ile [^\n]+?, line )\d+", r"\1N", text)
     return "\n".join(line.rstrip() for line in text.strip().splitlines())
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 
 def _brief(evidence: str) -> str:
@@ -111,8 +128,8 @@ def _brief(evidence: str) -> str:
 
 
 def _detail(evidence: str, limit: int = 900) -> str:
-    """The end of the failure text: with short tracebacks that is the failing line, the values and any example."""
-    return evidence if len(evidence) <= limit else "..." + evidence[-limit:]
+    """The failing lines and the values: the start of long evidence, plus its end, where a property test has its example."""
+    return evidence if len(evidence) <= limit else f"{evidence[:limit - 300]}\n...\n{evidence[-300:]}"
 
 
 # ---------------------------------------------------------------------------- comparability of the inputs
@@ -225,9 +242,36 @@ def _rebased(spec: CheckSpec, project: Path, tree: Path) -> CheckSpec:
 
 # ---------------------------------------------------------------------------- pytest: matched focused runs
 
+def _pytest(spec: CheckSpec) -> list[str]:
+    """How this check starts pytest: `python -m pytest`, or a pytest executable."""
+    return spec.argv[:spec.argv.index("-m") + 2] if "-m" in spec.argv else spec.argv[:1]
+
+
 def _python(spec: CheckSpec) -> list[str]:
-    index = spec.argv.index("-m") if "-m" in spec.argv else 0
-    return spec.argv[:index]
+    return spec.argv[:spec.argv.index("-m")] if "-m" in spec.argv else []
+
+
+def _starts_pytest(spec: CheckSpec) -> bool:
+    """False for a project's own wrapper script around pytest: it is compared like any other tool."""
+    return bool(spec.argv) and spec.id == "python.pytest" and not spec.internal and Path(_pytest(spec)[-1]).stem == "pytest"
+
+
+def prepare(plan: Plan) -> Plan:
+    """The same plan with test runs that can be attributed afterwards.
+
+    A project's own `-x` would hide every failure behind the first one, and a coverage threshold or session hook fails
+    a run without naming a test, so pytest must run everything it selected and say when something else failed.
+    """
+    checks = []
+    for spec in plan.checks:
+        if _starts_pytest(spec) and not spec.unavailable:
+            env = {**{key: os.environ.get(key, "") for key in ("PYTHONPATH", "PYTEST_PLUGINS", "PYTEST_ADDOPTS")}, **spec.env}
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [env["PYTHONPATH"], str(regression.PROBE_DIR)]))
+            env["PYTEST_PLUGINS"] = ",".join(filter(None, [env["PYTEST_PLUGINS"], regression.PROBE]))
+            env["PYTEST_ADDOPTS"] = f"{env['PYTEST_ADDOPTS']} --maxfail=0".strip()
+            spec = replace(spec, env=env)
+        checks.append(spec)
+    return replace(plan, checks=checks)
 
 
 def _junit(path: Path, *trees: Path | str) -> dict[str, Outcome] | None:
@@ -242,7 +286,8 @@ def _junit(path: Path, *trees: Path | str) -> dict[str, Outcome] | None:
         for child in case:
             if child.tag in ("failure", "error"):
                 text = child.text or child.get("message") or ""  # the text repeats the message
-                outcome = Outcome("failed" if child.tag == "failure" else "error", normalize(text, *trees))
+                raw = normalize(text, *trees)
+                outcome = Outcome("failed" if child.tag == "failure" else "error", redact_text(raw), _digest(raw))
                 break
             if child.tag == "skipped":
                 outcome = Outcome("skipped")
@@ -251,56 +296,47 @@ def _junit(path: Path, *trees: Path | str) -> dict[str, Outcome] | None:
     return found
 
 
-def _run_nodes(spec: CheckSpec, tree: Path, nodes: list[str], timeout: float, *, seeded: bool,
-               base_component: Path | None = None,
+def _run_nodes(spec: CheckSpec, tree: Path, nodes: list[str], timeout: float, *, current: Path | None = None,
                collect: dict[str, Any] | None = None) -> tuple[dict[str, Outcome] | None, str]:
     """Run exactly these tests in `tree`; (None, reason) when the run says nothing about them.
 
-    With `collect`, property tests go through all their examples and it receives the probe's records.
+    `current` is the current tree when `tree` is the base copy: nothing may be imported from it. With `collect`,
+    property tests go through all their examples and it receives the probe's records.
     """
     if timeout <= 1:
         return None, "no time left to compare with the base"
+    python = _python(spec)
+    has = toolchain.python_modules(tuple(python), ("hypothesis", "xdist"), str(current or tree)) if python else {}
     with tempfile.TemporaryDirectory(prefix="hipson-focus-") as directory:
-        report = Path(directory) / "junit.xml"
-        argv = [*_python(spec), "-m", "pytest", "-q", "--tb=short", "--color=no", "-p", "no:cacheprovider",
-                "-o", "junit_family=xunit2", "-o", "junit_logging=no", f"--junitxml={report}"]
-        env = {**runner.environment(spec), "HYPOTHESIS_STORAGE_DIRECTORY": str(Path(directory) / "hypothesis")}
-        search = [env["PYTHONPATH"]] if env.get("PYTHONPATH") else []
-        if base_component is not None:  # an editable install must not make the base run import the current tree
-            search = [str(path) for path in (base_component / "src", base_component) if path.is_dir()] + search
-        examples = Path(directory) / "examples.json"
-        if seeded:
-            shutil.copyfile(Path(__file__).with_name("example_probe.py"), Path(directory) / "hipson_example_probe.py")
-            argv += ["--hypothesis-seed=0", "-p", "hipson_example_probe"]
-            env["HIPSON_EXAMPLES"] = str(examples)
-            env["HIPSON_EXAMPLES_MODE"] = "detect" if collect is None else "collect"
-            search.append(directory)
-        if search:
-            env["PYTHONPATH"] = os.pathsep.join(search)
+        report, probe = Path(directory) / "junit.xml", Path(directory) / "probe.json"
+        argv = [*_pytest(spec), "-vvv", "--tb=short", "--color=no", "-p", "no:cacheprovider", "--maxfail=0",
+                "-o", "junit_family=xunit2", "-o", "junit_logging=no", f"--junitxml={report}",
+                *(["--hypothesis-seed=0"] if has.get("hypothesis") else []), *(["-n0"] if has.get("xdist") else [])]
+        env = {**runner.environment(spec), "HYPOTHESIS_STORAGE_DIRECTORY": str(Path(directory) / "hypothesis"),
+               "HIPSON_PROBE_OUT": str(probe), "HIPSON_PROBE_COLLECT": "" if collect is None else "1"}
+        if current is not None:  # an editable install must not make the base run import the current tree
+            paths = regression.import_paths(python, current, tree, spec.component) if python else [str(tree / spec.component)]
+            env["PYTHONPATH"] = os.pathsep.join([*paths, env["PYTHONPATH"]])
+            env |= {"HIPSON_PROBE_FOREIGN": str(current), "HIPSON_PROBE_TREE": str(tree)}
         code, output, error = runner.run_process([*argv, *nodes], cwd=spec.cwd, timeout=timeout, env=env)
         if error == "timeout":
             return None, "the comparison run timed out"
         if error or code is None:
             return None, "the test runner is not available"
-        outcomes = _junit(report, tree)
-        if examples.is_file() and outcomes:
-            try:
-                records = json.loads(examples.read_text(encoding="utf-8"))
-            except ValueError:
-                records = {}
-            for node, record in records.items():
-                outcome = _find(outcomes, node)
-                if outcome is not None:
-                    outcome.examples = "yes" if record["supported"] else "no"
-                    if collect is not None:
-                        collect[node] = {**record, "passed": outcome.status == "passed"}
-        if code in (0, 1) and outcomes:
-            return outcomes, ""
         if code == 4 and re.search(r"not found: |file or directory not found", output):
             return {}, ""  # pytest names every selector it cannot resolve; the caller retries without them
-        if code in (2, 5) and outcomes is not None:
-            return outcomes, ""
-        return None, f"the comparison run did not execute the tests (pytest exit {code})"
+        outcomes, records = _junit(report, tree), regression.probe_report(probe)
+        if not records or outcomes is None or code not in (0, 1, 2, 5):
+            return None, f"the comparison run did not execute the tests (pytest exit {code})"
+        if records["foreign"]:
+            return None, f"the base run imported {records['foreign']}, which is the current code"
+        for node, record in records["tests"].items():
+            outcome = _find(outcomes, node)
+            if outcome is not None:
+                outcome.examples = "yes" if record["supported"] else "no"
+                if collect is not None:
+                    collect[node] = {**record, "passed": outcome.status == "passed"}
+        return outcomes, ""
 
 
 def _node_key(node: str) -> str:
@@ -332,30 +368,24 @@ def _by_node(records: dict[str, Any], node: str) -> Any:
     return records[matches[0]] if len(matches) == 1 else None
 
 
-def _failing_nodes(result: CheckResult) -> list[str]:
-    return list(dict.fromkeys(item.node for item in result.diagnostics if item.node))
+def _failing_nodes(result: CheckResult, root: Path) -> list[str]:
+    return list(dict.fromkeys(item.node for item in result.diagnostics
+                              if item.node and regression.is_node(item.node, root)))
 
 
-def _base_outcomes(spec: CheckSpec, project: Path, tree: Path, nodes: list[str], component: str, deadline: float,
-                   seeded: bool) -> tuple[dict[str, list[Outcome]], str]:
+def _base_outcomes(spec: CheckSpec, project: Path, tree: Path, nodes: list[str],
+                   deadline: float) -> tuple[dict[str, list[Outcome]], str]:
     """Two runs of `nodes` on the base. A node the base does not have is reported as `absent`."""
     rebased = _rebased(spec, project, tree)
-    present = [node for node in nodes if (tree / component / node.split("::", 1)[0]).is_file()]
+    present = [node for node in nodes if (tree / spec.component / node.split("::", 1)[0]).is_file()]
     found: dict[str, list[Outcome]] = {node: [Outcome("absent")] for node in nodes if node not in present}
-    root = tree / component
-    problem = regression.probe_imports(_python(spec), root, tree)
-    if problem:
-        return found, problem
     for _attempt in range(2):
         if not present:
             break
-        outcomes, reason = _run_nodes(rebased, tree, present, deadline - time.monotonic(), seeded=seeded,
-                                      base_component=root)
+        outcomes, reason = _run_nodes(rebased, tree, present, deadline - time.monotonic(), current=project)
         if outcomes == {}:  # at least one selector is unknown on the base: ask for them one by one
-            outcomes = {}
             for node in present:
-                single, reason = _run_nodes(rebased, tree, [node], deadline - time.monotonic(), seeded=seeded,
-                                            base_component=root)
+                single, reason = _run_nodes(rebased, tree, [node], deadline - time.monotonic(), current=project)
                 if single is None:
                     return found, reason
                 outcomes[_node_key(node)] = _find(single, node) or Outcome("absent")
@@ -386,9 +416,8 @@ def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[st
     now: dict[str, Any] = {}
     before: dict[str, Any] = {}
     rebased = _rebased(spec, project, tree)
-    _run_nodes(spec, project, nodes, deadline - time.monotonic(), seeded=True, collect=now)
-    _run_nodes(rebased, tree, nodes, deadline - time.monotonic(), seeded=True, collect=before,
-               base_component=tree / spec.component)
+    _run_nodes(spec, project, nodes, deadline - time.monotonic(), collect=now)
+    _run_nodes(rebased, tree, nodes, deadline - time.monotonic(), collect=before, current=project)
     for node in nodes:
         mine, old = _failing_examples(_by_node(now, node), project), _failing_examples(_by_node(before, node), tree)
         if mine is None or old is None:
@@ -397,7 +426,7 @@ def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[st
         elif fresh := mine[1] - old[1]:
             shown = min(fresh, key=lambda text: (len(text), text))
             verdicts[node] = (CHANGED, f"fails on the base too, but now also for {sum(fresh.values())} generated input(s) "
-                                       f"that passed or failed differently there, e.g. {shown[:300]}")
+                                       f"that passed or failed differently there, e.g. {redact_text(shown)[:300]}")
         elif mine[0] != old[0]:
             verdicts[node] = (UNCERTAIN, "the same first counterexample on the base, but the test generated different "
                                          "inputs there, so the runs are not comparable")
@@ -420,56 +449,87 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return NEW, "skipped on the base, fails now"
     if first.status == "passed":
         return NEW, "passes on the base, fails now"
-    if _ENVIRONMENT.search(first.evidence) and first.evidence != now.evidence:
+    if _ENVIRONMENT.search(first.evidence) and first.digest != now.digest:
         return UNCERTAIN, "the base copy cannot run this test the same way (missing file, module or service)"
     if len(before) < 2:
         return UNCERTAIN, "the base failure could not be confirmed by a second run"
     if before[1] != first:
         return UNCERTAIN, "unstable on the base: two runs gave different results"
-    if (first.status, first.evidence) != (now.status, now.evidence):
+    if (first.status, first.digest) != (now.status, now.digest):
         return CHANGED, "also fails on the base, but with a different failure"
     return INHERITED, "the same failure exists on the base (reproduced twice)"
+
+
+def _matches_full_run(result: CheckResult, node: str, now: Outcome) -> bool:
+    """Whether the failure of the full run is the one the focused run reproduced: a new one could hide behind it.
+
+    pytest shortens the message in its summary, so the parts it kept must appear, in order, in the full evidence.
+    """
+    def flat(text: str) -> str:
+        return re.sub(r"\s+", "", re.sub(r"^E(\s|$)", "", text, flags=re.MULTILINE))
+
+    evidence, name = flat(now.evidence), node.partition("::")[2] or node
+    message = next((item.message for item in result.diagnostics if item.node == node), "")
+    message = re.sub(rf"^(failed|error) {re.escape(name)}(: )?", "", message)
+    if not message:  # the test name left no room for it in the summary
+        return flat(_brief(now.evidence)) in flat(result.tail)
+    position = 0
+    for part in re.split(r"\.\.\.|\[REDACTED\]", message):
+        position = evidence.find(flat(part), position)
+        if position < 0:
+            return False
+    function = name.rpartition("::")[2].partition("[")[0]
+    examples = [item.message.partition(": ")[2] for item in result.diagnostics if item.tool == "hypothesis"]
+    return all(flat(text)[:300] in evidence for text in examples if text.startswith(f"{function}("))
 
 
 def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: Plan, tree: _BaseTree,
                     deadline: float, cache: _Cache) -> list[Item]:
     component = spec.component
-    nodes = _failing_nodes(result)
+    nodes = _failing_nodes(result, project / component)
 
     def item(node: str, verdict: str, reason: str, now: str = "", before: str = "") -> Item:
-        command = " ".join(quote(part) for part in [*spec.argv[:spec.argv.index("pytest") + 1], "-q", node]) \
-            if "pytest" in spec.argv else ""
+        command = " ".join(quote(part) for part in [*_pytest(spec), "-q", node])
         return Item(check=spec.id, component=component, id=node, verdict=verdict, reason=reason, evidence=_brief(now),
                     base_evidence=_brief(before) if before != now else "", command=command,
-                    detail=_detail(now) if verdict in (NEW, CHANGED, UNCERTAIN) else "")
+                    detail=_detail(now) if verdict in (NEW, CHANGED, UNCERTAIN) else "", digest=_digest(now) if now else "")
 
+    if regression.PROBE not in spec.env.get("PYTEST_PLUGINS", ""):
+        return [item(spec.id, UNCERTAIN, "the checks were not run with a comparison in mind (see baseline.prepare)")]
+    outside = next((line.partition(OUTSIDE)[2] for line in result.tail.splitlines() if line.startswith(OUTSIDE)), "")
+    beside = [replace(item(spec.id, UNCERTAIN, f"the run also failed outside its tests: {redact_text(outside)}"),
+                      command="")] if outside else []
     if not nodes:
-        return [item(spec.id, UNCERTAIN, "the failure names no test")]
+        return beside or [item(spec.id, UNCERTAIN, "the failure names no test")]
     if len(nodes) > MAX_NODES:
         return [item(spec.id, UNCERTAIN, f"{len(nodes)} failing tests are too many to compare one by one")]
     python = _python(spec)
-    seeded = bool(python) and toolchain.python_modules(tuple(python), ("hypothesis",), spec.cwd).get("hypothesis", False)
-    current, reason = _run_nodes(spec, project, nodes, deadline - time.monotonic(), seeded=seeded)
+    current, reason = _run_nodes(spec, project, nodes, deadline - time.monotonic())
     if current is None:
-        return [item(node, UNCERTAIN, reason) for node in nodes]
-    key = cache.key(plan.base, spec, seeded, project / component, python[0] if python else "")
+        return beside + [item(node, UNCERTAIN, reason) for node in nodes]
+    key = cache.key(plan.base, spec, project / component, python[0] if python else "")
     known = cache.nodes(key)
     missing = [node for node in nodes if node not in known]
     if missing:
-        fresh, reason = _base_outcomes(spec, project, tree.get({component}), missing, component, deadline, seeded)
+        fresh, reason = _base_outcomes(spec, project, tree.get({component}), missing, deadline)
         if not reason:
             cache.remember(key, fresh)
         known.update(fresh)
     second = [node for node in nodes if (found := _find(current, node)) and found.examples
               and _judge(found, known.get(node, []))[0] == INHERITED]
     examples = _compare_examples(spec, project, tree.get({component}), second, deadline) if second else {}
-    items = []
+    items = beside
     for node in nodes:
         now = _find(current, node)
         before = known.get(node, [])
         verdict, why = _judge(now, before) if before or not reason else (UNCERTAIN, reason)
         if verdict == INHERITED:
             verdict, why = examples.get(node, (verdict, why))
+            if now is not None and not now.examples and _PROPERTY.search(now.evidence):
+                verdict, why = UNCERTAIN, ("the same first counterexample on the base, but the other inputs could not be "
+                                           "listed, so a second defect is not excluded")
+            elif now is not None and not _matches_full_run(result, node, now):
+                verdict, why = UNCERTAIN, "the base has the failure this test gives alone, but the full run gave another one"
         timed = {found.node for found in result.diagnostics if _TIMING.search(found.message)}
         slow = node in timed and now is not None and now.status == "passed"
         if slow:
@@ -485,17 +545,52 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
 
 # ---------------------------------------------------------------------------- other tools: diagnostic comparison
 
-def _signatures(result: CheckResult, *trees: Path | str) -> Counter[str]:
-    return Counter(normalize(f"{item.path}|{item.code}|{item.message}", *trees) for item in result.diagnostics)
+_DEFINITION = re.compile(r"^(?:[\w@()\s]*\s)?(?:def|class|function|interface|namespace)\s+(\w+)|^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=")
+_HIDES_MORE = re.compile(r"prevented further checking|invalid-syntax|\bE999\b|Parsing error|\[syntax\]", re.IGNORECASE)
+
+
+def _place(root: Path, path: str, line: int) -> str:
+    """The flagged source line and the names of the definitions around it. Line numbers move; these identify the spot."""
+    try:
+        lines = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+        source = lines[line - 1]
+    except (OSError, IndexError):
+        return ""
+    names, indent = [], len(source) - len(source.lstrip())
+    for text in reversed(lines[:max(line - 1, 0)]):
+        depth = len(text) - len(text.lstrip())
+        if text.strip() and depth < indent:
+            indent = depth
+            if match := _DEFINITION.match(text):
+                names.append(match.group(1) or match.group(2))
+        if not indent:
+            break
+    return "|".join([source.strip(), *names])
+
+
+def _signature(item: Diagnostic, cwd: str, tree: Path) -> tuple[str, str]:
+    """(what is reported, where): the same finding in other code is not the same finding."""
+    what = re.sub(r"\bline \d+\b", "line N", normalize(f"{item.path}|{item.code}|{item.message}", tree))
+    return what, _place(Path(cwd), item.path or "", item.line or 0)
+
+
+def _unexplained(result: CheckResult) -> str:
+    """Why the listed diagnostics may not be the tool's whole answer."""
+    if _HIDES_MORE.search(result.tail) or any(_HIDES_MORE.search(f"{item.code} {item.message}") for item in result.diagnostics):
+        return "an error stopped the tool early, so it may hide others"
+    total = re.search(r"\bFound (\d+) errors?\b", f"{result.summary}\n{result.tail}")
+    if total and int(total.group(1)) != len(result.diagnostics):
+        return f"the tool counts {total.group(1)} findings, but {len(result.diagnostics)} could be read"
+    return ""
 
 
 def _compare_generic(spec: CheckSpec, result: CheckResult, project: Path, plan: Plan, tree: _BaseTree,
                      deadline: float) -> list[Item]:
     command = " ".join(quote(part) for part in result.argv)
 
-    def item(name: str, verdict: str, reason: str, evidence: str = "") -> Item:
-        return Item(check=spec.id, component=spec.component, id=name, verdict=verdict, reason=reason,
-                    evidence=evidence[:200], command=command)
+    def item(name: str, verdict: str, reason: str, evidence: str = "", whole: CheckResult | None = None) -> Item:
+        return Item(check=spec.id, component=spec.component, id=redact_text(name), verdict=verdict, reason=reason,
+                    evidence=redact_text(evidence)[:200], command=command, digest=_failure_digest(whole) if whole else "")
 
     if spec.internal in RELATIVE:
         return [item(f"{found.path}:{found.line}" if found.path else spec.id, NEW, "this check only looks at your change",
@@ -519,22 +614,21 @@ def _compare_generic(spec: CheckSpec, result: CheckResult, project: Path, plan: 
     if before.status is Status.PASSED:
         return [item(found.render(), NEW, "passes on the base, fails now") for found in result.diagnostics] or [
             item(spec.id, NEW, "passes on the base, fails now", result.summary)]
-    if not result.diagnostics:
-        now_text, base_text = normalize(result.tail, project), normalize(before.tail, base_tree)
-        if now_text and now_text == base_text:
-            return [item(spec.id, INHERITED, "the same output on the base", result.summary)]
-        return [item(spec.id, UNCERTAIN, "fails on the base too, but the output names no comparable failure",
-                     result.summary)]
-    budget = _signatures(before, base_tree)
-    operations = {found.message.split(" | reproduce: ")[0] for found in before.diagnostics if found.tool == "schemathesis"}
+    if spec.parser not in STATIC or not result.diagnostics:
+        return [item(spec.id, UNCERTAIN, "fails on the base too, but the output does not say enough to tell whether it is the "
+                                         "same failure", result.summary, result)]
+    reason = _unexplained(result) or _unexplained(before)
+    known = [_signature(found, rebased.cwd, base_tree) for found in before.diagnostics]
+    budget, reported = Counter(known), Counter(what for what, _ in known)
     items = []
     for found in result.diagnostics:
-        signature = normalize(f"{found.path}|{found.code}|{found.message}", project)
+        signature = _signature(found, spec.cwd, project)
         if budget[signature] > 0:
             budget[signature] -= 1
-            items.append(item(found.render(), INHERITED, "the same finding exists on the base"))
-        elif found.tool == "schemathesis" and found.message.split(" | reproduce: ")[0] in operations:
-            items.append(item(found.render(), CHANGED, "this operation fails on the base too, but for another request"))
+            items.append(item(found.render(), UNCERTAIN if reason else INHERITED,
+                              reason or "the same finding exists on the base"))
+        elif reported[signature[0]]:
+            items.append(item(found.render(), CHANGED, "the base has this finding too, but for other code"))
         else:
             items.append(item(found.render(), NEW, "not reported on the base"))
     return items
@@ -556,8 +650,8 @@ class _Cache:
             "schema": SCHEMA, "entries": {}}
 
     @staticmethod
-    def key(base: str, spec: CheckSpec, seeded: bool, root: Path, executable: str) -> str:
-        stamp: list[Any] = [base, spec.id, spec.component, seeded, os.path.realpath(executable), executable,
+    def key(base: str, spec: CheckSpec, root: Path, executable: str) -> str:
+        stamp: list[Any] = [base, spec.id, spec.component, os.path.realpath(executable), executable,
                             sorted(spec.env.items()), sys.version_info[:2]]
         for environment in {Path(executable).parent.parent, root / ".venv"}:
             for packages in sorted(environment.glob("lib/python*/site-packages")) + [environment / "Lib/site-packages"]:
@@ -593,6 +687,13 @@ class _Cache:
 
 # ---------------------------------------------------------------------------- entry point
 
+def _failure_digest(result: CheckResult, name: str = "") -> str:
+    """Identity of a failure that was not compared: what it says, without the timing that differs in every run."""
+    said = [item.message for item in result.diagnostics if not name or name in (item.node, result.id)]
+    said += [line for line in result.tail.splitlines() if line.startswith("E ")]
+    return _digest(normalize("\n".join(said or result.tail.splitlines()[-15:])))
+
+
 def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: float | None = None,
             dirty_at_start: list[str] | None = None) -> dict[str, Any]:
     """Attribute every failure of `report`. `dirty_at_start`: files already modified when the session began."""
@@ -622,18 +723,20 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
                 config = _changed_inputs(project, pinned.base, plan.changed, spec.component)
                 reason = f"{config} changed, so runs before and after are not comparable" if config else ""
             if spec is None or reason:
-                names = _failing_nodes(result) or [result.id]
+                names = _failing_nodes(result, project / result.component) or [result.id]
                 items += [Item(result.id, result.component, name, UNCERTAIN, reason or "unknown check",
-                               evidence=result.summary) for name in names[:MAX_NODES]]
+                               evidence=redact_text(result.summary), digest=_failure_digest(result, name))
+                          for name in names[:MAX_NODES]]
                 continue
             try:
-                if spec.parser == "pytest" and not spec.internal and "pytest" in spec.argv:
+                if _starts_pytest(spec):
                     items += _compare_pytest(spec, result, project, pinned, tree, deadline, cache)
                 else:
                     items += _compare_generic(spec, result, project, pinned, tree, deadline)
-            except (OSError, RuntimeError, ValueError) as exc:
+            except Exception as exc:  # whatever went wrong here, the failure itself must stay visible
                 items.append(Item(result.id, result.component, result.id, UNCERTAIN,
-                                  f"the base could not be replayed: {type(exc).__name__}: {exc}"[:300]))
+                                  redact_text(f"the base could not be replayed: {type(exc).__name__}: {exc}"[:300]),
+                                  evidence=redact_text(result.summary), digest=_failure_digest(result)))
     finally:
         tree.close()
     if report.get("fingerprint") and gitutil.fingerprint(project) != report["fingerprint"]:
@@ -660,7 +763,7 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
 
 def identity(comparison: dict[str, Any], *verdicts: str) -> str:
     """Stable id of a set of failures, so the same set is not raised twice."""
-    chosen = sorted((item["check"], item["component"], item["id"], item.get("evidence", ""))
+    chosen = sorted((item["check"], item["component"], item["id"], item.get("digest") or item.get("evidence", ""))
                     for item in comparison["items"] if item["verdict"] in verdicts)
     return hashlib.sha256(json.dumps(chosen).encode()).hexdigest()[:16] if chosen else ""
 

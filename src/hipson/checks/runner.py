@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar
 
 from hipson.checks import gitutil, parsers
 from hipson.checks.model import (
@@ -38,6 +38,7 @@ from hipson.checks.model import (
 from hipson.checks.planner import Plan
 
 TAIL_LINES = 40
+UNSTABLE = "failed once beside the contract check and passed when repeated alone"
 CACHE_FILE = "last-check.json"
 
 
@@ -69,6 +70,8 @@ class _RunningProcesses:
                     _kill_group(child)
 
 
+_Item = TypeVar("_Item")
+_Result = TypeVar("_Result")
 _parallel_processes: ContextVar[_RunningProcesses | None] = ContextVar("_parallel_processes", default=None)
 
 
@@ -82,6 +85,7 @@ def _tail(text: str) -> str:
 def environment(spec: CheckSpec) -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")  # the output is read as UTF-8; Windows pipes default to the ANSI page
     env["NO_COLOR"] = "1"
     for key, value in spec.env.items():
         if key == "PATH":
@@ -221,7 +225,10 @@ def _run_spec(spec: CheckSpec, timeout: float, extra_argv: list[str] | None = No
     if code is None:  # run_process returns None only together with an error kind handled above
         return CheckResult(id=spec.id, kind=spec.kind, status=Status.INCONCLUSIVE, summary="no exit status",
                            argv=spec.argv, tail=_tail(output))
+    from hipson.redaction import redact_text
+
     status, summary, diagnostics = parsers.parse(spec.parser, code, output, spec.tool or spec.parser)
+    diagnostics = [replace(item, message=redact_text(item.message)) for item in diagnostics]
     return CheckResult(id=spec.id, kind=spec.kind, status=status, summary=summary, exit_code=code, argv=spec.argv,
                        diagnostics=diagnostics, tail="" if status is Status.PASSED else _tail(output),
                        fix=spec.fix if status is Status.UNAVAILABLE else "")
@@ -304,8 +311,8 @@ def _schemathesis_rejects(spec: CheckSpec, project: Path, plan: Plan, timeout: f
     try:
         tree = scratch / "base"
         tree.mkdir()
-        if base is None:
-            raise RuntimeError("no base revision")
+        if base is None or gitutil.run_git(project, "merge-base", "--is-ancestor", base, "HEAD").returncode != 0:
+            raise RuntimeError("the base is not an ancestor of HEAD, so its code is not run")
         regression.extract_base(project, base, tree)
         regression.link_environments(project, tree, {spec.component})
 
@@ -348,20 +355,20 @@ def _load_cache(project: Path) -> dict[str, Any]:
         return {}
 
 
-def _run_parallel(groups: list[list[CheckSpec]], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
-    """Run groups at the same time; the checks inside one group run one after another."""
+def parallel(function: Callable[[_Item], _Result], items: list[_Item], workers: int = 4) -> list[_Result]:
+    """Call `function` for all items at the same time; an interruption kills every process they started."""
     processes = _RunningProcesses()
 
-    def worker(group: list[CheckSpec]) -> list[CheckResult]:
+    def worker(item: _Item) -> _Result:
         token = _parallel_processes.set(processes)
         try:
-            return [run_check(spec) for spec in group]
+            return function(item)
         finally:
             _parallel_processes.reset(token)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(groups))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         try:
-            return [result for results in pool.map(worker, groups) for result in results]
+            return list(pool.map(worker, items))
         except BaseException:
             processes.cancel()
             pool.shutdown(wait=False, cancel_futures=True)  # queued in-process checks must not start
@@ -375,14 +382,32 @@ def _run_beside_fuzzers(specs: list[CheckSpec], run_check: Callable[[CheckSpec],
     """Contract fuzzing next to the test suites. Suites still run one after another.
 
     The app under test may share something with its own tests (a database, a file), so anything but a pass is
-    run again alone and only that result counts.
+    run again alone. A failure is only replaced by a run that completed, and a pass after a failure says so.
     """
     suites = [spec for spec in specs if spec.internal not in _FUZZERS]
     groups = [group for group in [suites, *([spec] for spec in specs if spec.internal in _FUZZERS)] if group]
     ordered = [spec for group in groups for spec in group]
     results = {id(spec): result for spec, result in zip(ordered, _run_parallel(groups, run_check), strict=True)}
-    return [run_check(spec) if results[id(spec)].status in (Status.FAILED, Status.INCONCLUSIVE) else results[id(spec)]
-            for spec in specs]
+
+    def settle(spec: CheckSpec) -> CheckResult:
+        first = results[id(spec)]
+        if first.status not in (Status.FAILED, Status.INCONCLUSIVE):
+            return first
+        alone = run_check(spec)
+        if first.status is Status.FAILED and alone.status is Status.PASSED:
+            what = first.diagnostics[0].message[:160] if first.diagnostics else first.summary
+            alone.summary += f"; {UNSTABLE} ({what})"
+        elif first.status is Status.FAILED and alone.status is not Status.FAILED:
+            return first
+        return alone
+
+    return [settle(spec) for spec in specs]
+
+
+def _run_parallel(groups: list[list[CheckSpec]], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+    """Run groups at the same time; the checks inside one group run one after another."""
+    return [result for results in parallel(lambda group: [run_check(spec) for spec in group], groups)
+            for result in results]
 
 
 def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool = False,

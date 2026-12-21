@@ -154,15 +154,10 @@ def test_the_working_tree_is_not_modified_and_scratch_copies_are_removed(tmp_pat
     scratch.mkdir()
     project = _repo(tmp_path, GREEN)
     _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = None")
-    monkeypatch.setattr(gaps.tempfile, "mkdtemp", lambda prefix: str(_made(scratch / prefix)))
+    monkeypatch.setattr(gaps.tempfile, "tempdir", str(scratch))
     before = gitutil.fingerprint(project)
     gaps.find(project)
     assert gitutil.fingerprint(project) == before and not list(scratch.iterdir())
-
-
-def _made(path):
-    path.mkdir()
-    return path
 
 
 # ---------------------------------------------------------------- once per session in the stop hook
@@ -188,3 +183,50 @@ def test_the_stop_hook_does_not_repeat_the_analysis_of_an_unchanged_tree(tmp_pat
     assert "decision" not in _hook(project, "stop", surface_gaps=True)
     with patch.object(gaps, "find", side_effect=AssertionError("ran again")):
         assert "decision" not in _hook(project, "stop", surface_gaps=True)
+
+
+def test_links_out_of_the_project_and_secrets_stay_out_of_the_report(tmp_path):
+    outside = tmp_path / "outside.py"
+    outside.write_text("def f(x):\n    if x:\n        raise ValueError('elsewhere')\n", encoding="utf-8")
+    project = _repo(tmp_path, GREEN)
+    try:
+        (project / "shop" / "linked.py").symlink_to(outside)
+    except OSError:
+        pytest.skip("no symlink privilege")
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = api_key = \"abcdef-0123456789\"")
+    found = gaps.find(project)
+    state = (gitutil.state_dir(project) / gaps.STATE_FILE).read_text(encoding="utf-8")
+    assert gaps.unnoticed(found) and "elsewhere" not in str(found) + state
+    assert "abcdef-0123456789" not in str(found) + gaps.render(found) + state
+
+
+def test_a_test_that_leaves_files_behind_does_not_look_like_proof(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"\" or \"\"")
+    leftover = ("from pathlib import Path\nfrom shop.notes import Notes\n\n\ndef test_once():\n    Notes().add('a', 'x')\n"
+                "    marker = Path(__file__).with_name('marker')\n    assert not marker.exists()\n    marker.write_text('x')\n")
+    (project / "tests" / "test_once.py").write_text(leftover, encoding="utf-8")
+    gap = gaps.find(project)["pieces"][0]["id"]
+    assert gaps.prove_gap(project, gap, ["tests/test_once.py"])["verdict"] == "not-detected"
+
+
+def test_nothing_is_left_behind_when_the_tree_cannot_be_copied(tmp_path, monkeypatch):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"-\"")
+    gap = gaps.find(project)["pieces"][0]["id"]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(gaps.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(gaps, "MAX_COPY_FILES", 1)
+    assert "too many to copy" in gaps.find(project)["summary"]
+    assert gaps.prove_gap(project, gap, ["tests/test_notes.py"])["verdict"] == "not-run"
+    assert not list(scratch.iterdir())
+
+
+def test_tests_that_import_the_working_tree_judge_nothing(tmp_path):
+    project = _repo(tmp_path, {**GREEN, "tests/conftest.py": "import sys\nfrom pathlib import Path\n\n"
+                                                             "sys.path.insert(0, Path('where').read_text())\n"})
+    (project / "where").write_text(str(project), encoding="utf-8")
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = \"-\"")
+    found = gaps.find(project)
+    assert found["status"] == "inconclusive" and not gaps.unnoticed(found) and "outside the copy" in found["summary"]

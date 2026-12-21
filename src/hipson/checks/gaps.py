@@ -25,15 +25,15 @@ import re
 import shutil
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from queue import SimpleQueue
 from typing import Any
 
-from hipson.checks import codeintel, gitutil, regression, toolchain
+from hipson.checks import codeintel, gitutil, regression, runner
 from hipson.checks.model import Status
 from hipson.checks.profile import Component, Profile, detect, is_test_path, list_files
+from hipson.redaction import redact_text
 
 SCHEMA = "hipson.gaps/1"
 STATE_FILE = "gaps.json"
@@ -76,7 +76,8 @@ class Piece:
 
     def public(self) -> dict[str, Any]:
         return {"id": self.id, "path": self.path, "line": self.line, "kind": self.kind, "category": self.category,
-                "size": max(1, len(self.added)), "added": self.added[:8], "removed": self.removed[:8], "verdict": self.verdict, "detail": self.detail,
+                "size": max(1, len(self.added)), "added": redact_text("\n".join(self.added[:8])).splitlines(),
+                "removed": redact_text("\n".join(self.removed[:8])).splitlines(), "verdict": self.verdict, "detail": self.detail,
                 "tests": self.tests[:10]}
 
 
@@ -263,10 +264,13 @@ def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
     """Every separable piece of the change in Python source files, most telling first."""
     found: list[Piece] = []
     for path in changed:
-        if not path.endswith(".py") or is_test_path(path) or not (project / path).is_file():
+        source = project / path
+        if not path.endswith(".py") or is_test_path(path) or source.is_symlink() or not source.is_file():
+            continue
+        if not source.resolve().is_relative_to(project.resolve()):  # reached through a linked directory
             continue
         try:
-            new = (project / path).read_text(encoding="utf-8")
+            new = source.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         old = gitutil.show(project, base, path)
@@ -288,41 +292,66 @@ def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
 # ---------------------------------------------------------------------------- running tests without a piece
 
 class _Copies:
-    """A few scratch copies of the current tree, reused between runs. Ignored files are not copied."""
+    """A few scratch copies of the current tree, reused between runs. Ignored files are not copied.
+
+    Every run starts from the same files: what a test creates, changes or deletes in its copy is put back.
+    """
 
     def __init__(self, project: Path, components: set[str], count: int) -> None:
         self.project = project
         self.scratch = Path(tempfile.mkdtemp(prefix="hipson-gaps-")).resolve()
         self.free: SimpleQueue[Path] = SimpleQueue()
-        files = list_files(project)[0]
-        if len(files) > MAX_COPY_FILES:
-            raise RuntimeError(f"{len(files)} files are too many to copy")
-        for index in range(count):
-            tree = self.scratch / str(index) / "tree"
-            for name in files:
-                source = project / name
-                if source.is_file() and not source.is_symlink():
-                    (tree / name).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, tree / name)
-            regression.link_environments(project, tree, components)
-            self.free.put(tree)
+        self.files: dict[Path, dict[str, tuple[int, int]]] = {}
+        try:
+            names = [name for name in list_files(project)[0]
+                     if (project / name).is_file() and not (project / name).is_symlink()]
+            if len(names) > MAX_COPY_FILES:
+                raise RuntimeError(f"{len(names)} files are too many to copy")
+            for index in range(count):
+                tree = self.scratch / str(index) / "tree"
+                tree.mkdir(parents=True)
+                self.files[tree] = {name: self._copy(tree, name) for name in names}
+                regression.link_environments(project, tree, components)
+                self.free.put(tree)
+        except BaseException:
+            self.close()
+            raise
+
+    def _copy(self, tree: Path, name: str) -> tuple[int, int]:
+        target = tree / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.project / name, target)
+        found = target.stat()
+        return found.st_mtime_ns, found.st_size
+
+    def _restore(self, tree: Path) -> None:
+        known, seen = self.files[tree], set()
+        for folder, folders, names in os.walk(tree):  # links are listed, not followed
+            folders[:] = [name for name in folders if not os.path.islink(os.path.join(folder, name))]
+            for name in names:
+                path = Path(folder) / name
+                relative = path.relative_to(tree).as_posix()
+                found = path.lstat()
+                if relative not in known:
+                    path.unlink()
+                elif known[relative] == (found.st_mtime_ns, found.st_size):
+                    seen.add(relative)
+        for name in known.keys() - seen:
+            known[name] = self._copy(tree, name)
 
     def run(self, component: Component, tests: list[str], change: tuple[str, str] | None,
             timeout: float, *, first_failure: bool = True) -> regression.Run:
         tree = self.free.get()
-        original = b""
         try:
             if change is not None:
-                original = (tree / change[0]).read_bytes()
                 (tree / change[0]).write_bytes(change[1].encode())
             argv, env = regression.command(component, self.project, tree, tests)
-            if first_failure:
-                argv.insert(argv.index("pytest") + 1, "-x")
+            argv.insert(argv.index("pytest") + 1, "-x" if first_failure else "--maxfail=0")
             env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(tree.parent / "hypothesis")
             return regression.run(argv, tree / component.root, env, timeout=timeout)
         finally:
-            if change is not None:
-                (tree / change[0]).write_bytes(original)
+            shutil.rmtree(tree.parent / "hypothesis", ignore_errors=True)
+            self._restore(tree)
             self.free.put(tree)
 
     def close(self) -> None:
@@ -386,13 +415,7 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
     except (OSError, RuntimeError) as exc:
         return f"the tree could not be copied: {exc}"
     try:
-        tree = copies.scratch / "0" / "tree"
-        for component in components.values():
-            python = toolchain.python_for(project / component.root, project) or ["python3"]
-            outside = regression.probe_imports(python, tree / component.root, tree)
-            if outside:
-                return outside
-
+        foreign: list[str] = []
         failing: dict[str, list[tuple[Piece, str]]] = {root: [] for root in components}
 
         def attempt(item: Piece, component: Component, tests: list[str]) -> regression.Run:
@@ -412,7 +435,10 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
                 passed = run.passed
                 run = attempt(item, component, tests[1:])
                 run.passed = passed + run.passed
-            if run.code == 0:
+            if run.foreign:
+                item.detail = "its tests ran the current code, not the copy"
+                foreign.append(run.foreign)
+            elif run.code == 0:
                 item.verdict = "unnoticed"
                 item.detail = f"without it {len(run.passed)} test(s) in {len(tests)} file(s) still pass"
             elif run.code is None:
@@ -422,11 +448,12 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
             elif regression.interface_only(run):
                 item.verdict, item.detail = "dependent", "the rest of the change needs it, so it cannot be judged alone"
             else:
-                item.verdict, item.detail = "noticed", f"{run.failed[0] if run.failed else 'a test'} fails without it"
-                failing[component.root].append((item, run.failed[0] if run.failed else tests[0]))
+                root = copies.scratch / "0" / "tree" / component.root
+                node = next((name for name in run.failed if regression.is_node(name, root)), tests[0])
+                item.verdict, item.detail = "noticed", f"{node} fails without it"
+                failing[component.root].append((item, node))
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            list(pool.map(judge, jobs))
+        runner.parallel(judge, jobs, workers)
         broken = ""
         for root, noticed in failing.items():  # a test that also fails in an unchanged copy noticed nothing
             if not noticed:
@@ -439,6 +466,8 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
                 if not control.failed or node in control.failed:
                     item.verdict, item.detail = "not-run", f"{node} does not pass in an unchanged copy of the tree"
                     broken = node
+        if foreign:
+            return f"the tests import {foreign[0]} (outside the copy)"
         if broken:
             return f"{broken} does not pass in an unchanged copy of the tree"
         return ""
@@ -464,12 +493,10 @@ def _report(status: Status, summary: str, base: str, found: list[Piece], started
 
 
 def _remember(project: Path, base: str, found: list[Piece]) -> None:
-    """Keep the undone versions so `--gap ID` also works after the tests, or the code, moved on."""
+    """Keep which file each id stood for, so `--gap ID` can still answer once that piece is gone. No source text."""
     path = gitutil.state_dir(project) / STATE_FILE
-    data = {"schema": SCHEMA, "base": base, "pieces": {item.id: {
-        "path": item.path, "line": item.line, "category": item.category, "kind": item.kind, "added": item.added,
-        "removed": item.removed, "mutated": item.mutated,
-        "current": hashlib.sha256((project / item.path).read_bytes()).hexdigest()} for item in found}}
+    data = {"schema": SCHEMA, "base": base, "pieces": {
+        item.id: {"path": item.path, "line": item.line, "category": item.category, "kind": item.kind} for item in found}}
     try:
         gitutil.write_atomic(path, json.dumps(data))
     except OSError:
@@ -531,7 +558,10 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
     component = _owner(profile, tests[0])
     if component is None:
         return result(Status.INCONCLUSIVE, "no-test", f"{tests[0]} belongs to no Python component")
-    copies = _Copies(project, {component.root}, 1)
+    try:
+        copies = _Copies(project, {component.root}, 1)
+    except (OSError, RuntimeError) as exc:
+        return result(Status.INCONCLUSIVE, "not-run", f"the tree could not be copied: {exc}")
     try:
         now = copies.run(component, tests, None, timeout, first_failure=False)
         without = copies.run(component, tests, (live.path, live.mutated), timeout, first_failure=False) if live else None
@@ -539,6 +569,8 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
         copies.close()
     evidence = {"failed_now": now.failed[:10], "failed_without": without.failed[:10] if without else [],
                 "example": _example(now if now.code else without)}
+    if now.foreign or (without is not None and without.foreign):
+        return result(Status.INCONCLUSIVE, "not-run", f"the test imports {now.foreign} (outside the copy)", **evidence)
     if now.code is None or (without is not None and without.code is None):
         return result(Status.INCONCLUSIVE, "not-run", "the tests did not finish", **evidence)
     if without is None:
@@ -564,4 +596,4 @@ def _example(run: regression.Run | None) -> str:
     if run is None:
         return ""
     match = re.search(r"^E?\s*(?:Falsifying example|Failing test case): (.*?\n\s*E?\s*\))", run.output, re.MULTILINE | re.DOTALL)
-    return " ".join(re.sub(r"^E\s", "", match.group(1), flags=re.MULTILINE).split())[:400] if match else ""
+    return redact_text(" ".join(re.sub(r"^E\s", "", match.group(1), flags=re.MULTILINE).split()))[:400] if match else ""

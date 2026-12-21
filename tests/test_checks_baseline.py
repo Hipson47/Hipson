@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from hipson.checks import baseline, cli, gitutil, hooks, runner, toolchain
+from hipson.checks.model import CheckResult, CheckSpec, Status
 from tests.test_checks import _commit, _git, _repo
 
 STOCK = """def reserve(level, qty):
@@ -65,7 +66,7 @@ def _edit(project, path, old, new):
 
 
 def _compare(project, base="HEAD", **kwargs):
-    plan, _ = cli.build_check_plan(project, "standard", base)
+    plan = baseline.prepare(cli.build_check_plan(project, "standard", base)[0])
     report = runner.run_plan(plan, project, keep_going=True)
     assert report["status"] == "failed", report["feedback"]
     compared = baseline.compare(report, plan, project, **kwargs)
@@ -295,3 +296,203 @@ def test_a_time_limit_that_only_the_full_run_exceeds_is_shown_but_does_not_block
     answer = _hook(project, "stop")
     assert "decision" not in answer, answer
     assert "still FAIL" in answer["systemMessage"] and "time limit" in answer["systemMessage"]
+
+
+# ---------------------------------------------------------------- hostile or sensitive text in test output
+
+def test_text_printed_by_a_test_never_becomes_a_pytest_option(tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep", encoding="utf-8")
+    noisy = ("from shop.stock import label\n\n\ndef test_noisy():\n"
+             f"    print('FAILED --junitxml={victim}')\n    print('FAILED ../outside.py::test_x')\n"
+             "    assert label('a') == 'b'\n")
+    project = _shop(tmp_path, **{"tests/test_noisy.py": noisy})
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+    compared, verdicts = _compare(project)
+    assert victim.read_text(encoding="utf-8") == "keep"
+    assert set(verdicts) == {"test_reserve", "test_noisy"} and "junitxml" not in json.dumps(compared)
+
+
+def test_secrets_are_redacted_but_two_different_ones_are_not_the_same_failure(tmp_path):
+    leak = "from shop.stock import label\n\n\ndef test_leak():\n    assert label('x') == 'password = \"hunter2-old\"'\n"
+    project = _shop(tmp_path, **{"tests/test_leak.py": leak, "shop/stock.py": STOCK.replace(
+        "code.upper()", "'password = \"hunter2-' + code + 'aa\"'")})
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", "'aa\"'", "'bb\"'")
+    answer = _hook(project, "stop")
+    state = "".join(path.read_text(encoding="utf-8") for path in gitutil.state_dir(project).rglob("*.json"))
+    assert answer["decision"] == "block" and "CHANGED" in answer["reason"]
+    assert "hunter2" not in answer["reason"] + state
+
+
+def test_an_unknown_tool_with_the_same_output_is_uncertain(tmp_path):
+    config = FILES["pyproject.toml"] + ('[[tool.hipson.checks.check]]\nid = "smoke"\nargv = ["{python}", "-c", '
+                                        '"raise SystemExit(\'broken\')"]\nmodes = ["standard"]\n')
+    project = _shop(tmp_path, **{"pyproject.toml": config, "shop/stock.py": STOCK.replace("- qty - 1", "- qty")})
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+    compared, _ = _compare(project)
+    assert [item["verdict"] for item in compared["items"]] == ["uncertain"]
+
+
+# ---------------------------------------------------------------- an old failure must not hide a new one
+
+def _tidy(project):
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+
+
+def test_values_that_pytest_would_shorten_are_compared(tmp_path):
+    rows = "def rows():\n    out = list(range(100))\n    out[50] = -1\n    return out\n"
+    check = "from shop.rows import rows\n\n\ndef test_rows():\n    assert rows() == list(range(100))\n"
+    project = _shop(tmp_path, **{"shop/rows.py": rows, "tests/test_rows.py": check})
+    _tidy(project)
+    assert _compare(project)[1]["test_rows"] == "inherited"
+    _edit(project, "shop/rows.py", "    return out", "    out[70] = -5\n    return out")
+    assert _compare(project)[1]["test_rows"] == "changed"
+
+
+@pytest.mark.parametrize("before, after", [("retry in 10s", "retry in 70s"), ("mask 0xdeadbeef", "mask 0xdeadbee0"),
+                                           ("error on line 7", "error on line 9")])
+def test_values_that_look_like_noise_are_compared(tmp_path, before, after):
+    check = "from shop.text import text\n\n\ndef test_text():\n    assert text() == 'fine'\n"
+    project = _shop(tmp_path, **{"shop/text.py": f"def text():\n    return '{before}'\n", "tests/test_text.py": check})
+    _edit(project, "shop/text.py", before, after)
+    assert _compare(project)[1]["test_text"] == "changed"
+
+
+def test_a_project_that_stops_at_the_first_failure_still_shows_the_second(tmp_path):
+    config = FILES["pyproject.toml"] + '[tool.pytest.ini_options]\naddopts = "-x"\n'
+    order = TEST_STOCK.replace("test_reserve", "test_a_reserve")
+    project = _shop(tmp_path, **{"pyproject.toml": config, "tests/test_stock.py": order})
+    _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
+    assert _compare(project)[1] == {"test_a_reserve": "inherited", "test_label": "new"}
+
+
+GATES = {
+    "hook": "def pytest_sessionfinish(session, exitstatus):\n    if LIMIT < 5:\n        session.exitstatus = 1\n",
+    "count": "import pytest\n\n\n@pytest.hookimpl(wrapper=True)\ndef pytest_runtestloop(session):\n    result = yield\n"
+             "    if LIMIT < 5:\n        session.testsfailed += 1\n    return result\n",
+}
+
+
+@pytest.mark.parametrize("gate", GATES)
+def test_a_run_that_also_fails_outside_its_tests_is_not_inherited(tmp_path, gate):
+    project = _shop(tmp_path, **{"shop/limits.py": "LIMIT = 9\n",
+                                 "tests/conftest.py": "from shop.limits import LIMIT\n\n\n" + GATES[gate]})
+    _hook(project, "session-start")
+    _tidy(project)
+    assert "stop allowed" in _hook(project, "stop")["systemMessage"]
+    _edit(project, "shop/limits.py", "9", "3")
+    _edit(project, "shop/stock.py", "# tidy", "# tidier")
+    answer = _hook(project, "stop")
+    assert answer["decision"] == "block" and "failed outside its tests" in answer["reason"]
+
+
+LIB = {"lib/store/__init__.py": "", "lib/store/core.py": "def size(items):\n    return len(items) + 1\n",
+       "tests/test_core.py": "from store.core import size\n\n\ndef test_size():\n    assert size([1]) == 1\n"}
+
+
+def test_an_editable_install_does_not_make_the_base_run_test_the_new_code(tmp_path, monkeypatch):
+    project = _shop(tmp_path, **LIB)
+    monkeypatch.setenv("PYTHONPATH", str(project / "lib"))  # what an editable install's .pth file does
+    _edit(project, "lib/store/core.py", "+ 1", "+ 2")
+    assert _compare(project)[1]["test_size"] == "changed"
+
+
+def test_a_base_run_that_imports_the_current_code_anyway_is_uncertain(tmp_path):
+    files = {**LIB, "tests/conftest.py": "import json, pathlib, sys\n\n"
+             "sys.path.insert(0, json.loads(pathlib.Path(__file__).with_name('where.json').read_text()))\n"}
+    project = _shop(tmp_path, **files, **{"tests/where.json": json.dumps(str(tmp_path / "project" / "lib"))})
+    where = json.loads((project / "tests" / "where.json").read_text(encoding="utf-8"))
+    assert where == str(project / "lib"), "the helper creates the project elsewhere now"
+    _edit(project, "lib/store/core.py", "+ 1", "+ 2")
+    compared, verdicts = _compare(project)
+    assert verdicts["test_size"] == "uncertain" and "current code" in str(compared["items"])
+
+
+def test_a_failure_that_only_the_full_run_shows_is_not_covered_by_an_older_one(tmp_path):
+    check = ("from shop.stock import reserve\nfrom shop.state import seen\n\n\ndef test_a_first():\n    seen.append(1)\n\n\n"
+             "def test_b_second():\n    assert not (seen and seen.count(1) > LIMIT), 'state leaks'\n    assert reserve(5, 2) == 3\n")
+    project = _shop(tmp_path, **{"shop/state.py": "seen = []\nLIMIT = 1\n", "tests/test_state.py": check.replace(
+        "import seen", "import LIMIT, seen")})
+    _tidy(project)
+    assert _compare(project)[1]["test_b_second"] == "inherited"
+    _edit(project, "shop/state.py", "LIMIT = 1", "LIMIT = 0")
+    assert _compare(project)[1]["test_b_second"] == "uncertain"
+
+
+def test_a_test_runner_that_only_names_the_failing_test_is_uncertain(tmp_path):
+    config = FILES["pyproject.toml"] + ('[[tool.hipson.checks.check]]\nid = "ui"\nargv = ["{python}", "ui.py"]\n'
+                                        'modes = ["standard"]\nparser = "jsunit"\n')
+    ui = "print(' FAIL  ui/cart.test.ts > adds')\nprint('Tests  1 failed | 2 passed')\nraise SystemExit(1)\n"
+    project = _shop(tmp_path, **{"pyproject.toml": config, "ui.py": ui, "shop/stock.py": STOCK.replace("- qty - 1", "- qty")})
+    _tidy(project)
+    assert [item["verdict"] for item in _compare(project)[0]["items"]] == ["uncertain"]
+
+
+def test_the_same_lint_message_for_other_code_is_not_inherited(tmp_path):
+    config = FILES["pyproject.toml"].replace('"pytest",', '"pytest", "ruff",') + "[tool.ruff]\nline-length = 100\n"
+    unused = "def a():\n    x = 1\n\n\ndef b():\n    return 2\n"
+    project = _shop(tmp_path, **{"pyproject.toml": config, "shop/unused.py": unused,
+                                 "shop/stock.py": STOCK.replace("- qty - 1", "- qty")})
+    (project / "shop" / "unused.py").write_text("LIMIT = 3\n\n\n" + unused, encoding="utf-8")
+    assert [item["verdict"] for item in _compare(project)[0]["items"]] == ["inherited"]  # only moved down
+    (project / "shop" / "unused.py").write_text("def a():\n    return 1\n\n\ndef b():\n    x = 1\n    return 2\n",
+                                                encoding="utf-8")
+    assert [item["verdict"] for item in _compare(project)[0]["items"]] == ["changed"]
+
+
+def test_without_a_known_session_start_the_policy_falls_back_to_strict(tmp_path):
+    project = _shop(tmp_path)
+    _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
+    _commit(project, "regression committed before Hipson saw the session")
+    _edit(project, "shop/pricing.py", "qty * price", "price * qty")
+    _edit(project, "shop/stock.py", "level - qty - 1", "level - qty - 1  # noted")
+    answer = _hook(project, "stop", session="never-started")
+    assert answer["decision"] == "block" and "session start is unknown" in answer["reason"]
+
+
+def test_a_comparison_that_breaks_never_allows_the_stop(tmp_path, monkeypatch):
+    project = _shop(tmp_path)
+    _hook(project, "session-start")
+    _tidy(project)
+    monkeypatch.setattr(baseline, "compare", lambda *a, **k: 1 / 0)
+    answer = _hook(project, "stop")
+    assert answer["decision"] == "block" and "ZeroDivisionError" in answer["reason"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks")
+def test_a_base_that_cannot_be_copied_is_uncertain_and_blocks(tmp_path):
+    project = _repo(tmp_path, FILES)
+    (project / "data").symlink_to("/nowhere/at/all")
+    _commit(project, "absolute link")
+    _hook(project, "session-start")
+    _tidy(project)
+    answer = _hook(project, "stop")
+    assert answer["decision"] == "block" and "could not be replayed" in answer["reason"]
+
+
+def test_another_uncertain_failure_is_raised_again(tmp_path):
+    project = _shop(tmp_path, **{"requirements.txt": "a\n"})
+    _hook(project, "session-start")
+    (project / "requirements.txt").write_text("b\n", encoding="utf-8")
+    _tidy(project)
+    assert _hook(project, "stop")["decision"] == "block"
+    _edit(project, "shop/stock.py", "# tidy", "# tidier")
+    assert "decision" not in _hook(project, "stop")
+    _edit(project, "shop/stock.py", "    return level - qty - 1", "    return {}[qty]")
+    assert _hook(project, "stop")["decision"] == "block"
+
+
+@pytest.mark.parametrize("alone, expected, says", [("passed", "passed", True), ("failed", "failed", False),
+                                                   ("inconclusive", "failed", False)])
+def test_a_failure_beside_the_contract_check_is_never_lost(alone, expected, says):
+    suite = CheckSpec("python.pytest", "tests", 2, ".", "")
+    fuzz = CheckSpec("python.schemathesis", "tests", 2, ".", "", internal="schemathesis")
+    answers = {"python.pytest": iter(["failed", alone]), "python.schemathesis": iter(["passed"])}
+
+    def run_check(spec):
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status(next(answers[spec.id])), summary="1 failed")
+
+    suites, fuzzed = runner._run_beside_fuzzers([suite, fuzz], run_check)
+    assert suites.status.value == expected and (runner.UNSTABLE in suites.summary) is says
+    assert fuzzed.status is Status.PASSED

@@ -72,6 +72,8 @@ def command_check(args: argparse.Namespace) -> int:
             + [f"note: {note}" for note in plan.notes])
         _emit(plan.to_dict(), args.json, text)
         return 0
+    if args.baseline:
+        plan = baseline.prepare(plan)
     report = runner.run_plan(plan, project, keep_going=args.keep_going or args.baseline, reuse=args.reuse)
     failed = report["status"] == Status.FAILED.value
     if args.baseline and failed:
