@@ -13,6 +13,9 @@ the base already had are shown once, with the command to reproduce them, and do 
 and is never reported as passed. Failures that cannot be attributed block once per distinct set. All blocks count
 towards the same MAX_BLOCKS guard.
 
+With `--gaps` (opt-in, `hipson enable --surface-gaps`) a stop that would be allowed is held once per session if parts
+of the change are noticed by no test (hipson.checks.gaps). The message says what to look at, not that it is a bug.
+
 Any internal error is reported as a system message and the stop is allowed (a broken hook must not trap the
 agent), which is visible to the user rather than silent.
 """
@@ -31,12 +34,14 @@ from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Any, TextIO
 
-from hipson.checks import baseline, gitutil, runner
+from hipson.checks import baseline, gaps, gitutil, runner
 from hipson.checks.cli import build_check_plan, project_root
 
 MAX_BLOCKS = 3
 MAX_REASON = 6000
 POLICIES = ("strict", "baseline")
+GAP_SECONDS = 60
+GAP_PIECES = 12
 SESSION_TTL = 14 * 24 * 3600
 
 
@@ -95,7 +100,7 @@ def _terminate(signum: int, _frame: Any) -> None:
 
 
 def run(event: str, *, client: str, budget: int, mode: str, stdin: TextIO, stdout: TextIO,
-        policy: str = "strict") -> int:
+        policy: str = "strict", surface_gaps: bool = False) -> int:
     deadline = time.monotonic() + budget
 
     def say(payload: dict[str, Any]) -> None:
@@ -117,7 +122,7 @@ def run(event: str, *, client: str, budget: int, mode: str, stdin: TextIO, stdou
         state = _load(session_file)
         if event == "session-start":
             return _session_start(project, payload, state, session_file, say)
-        return _stop(project, state, session_file, deadline, mode, client, say, policy)
+        return _stop(project, state, session_file, deadline, mode, client, say, policy, surface_gaps)
     except Exception as exc:  # a hook must never crash the agent; the error is shown instead
         say({"systemMessage": f"hipson {event} hook error (stop allowed): {type(exc).__name__}: {exc}"[:500]})
         return 0
@@ -145,7 +150,7 @@ def _session_start(project: Path, payload: dict[str, Any], state: dict[str, Any]
 
 
 def _stop(project: Path, state: dict[str, Any], session_file: Path, deadline: float, mode: str, client: str,
-          say: Any, policy: str = "strict") -> int:
+          say: Any, policy: str = "strict", surface_gaps: bool = False) -> int:
     base = str(state.get("base") or "HEAD")
     if not gitutil.resolve_ref(project, base):
         base = "HEAD"
@@ -160,7 +165,7 @@ def _stop(project: Path, state: dict[str, Any], session_file: Path, deadline: fl
     seconds = report["duration_ms"] / 1000
     command = hipson_command()
     if status == "failed" and policy == "baseline":
-        return _stop_compared(project, plan, report, state, session_file, deadline, mode, command, say)
+        return _stop_compared(project, plan, report, state, session_file, deadline, mode, command, say, surface_gaps)
     if status == "failed":
         blocks = int(state.get("blocks", 0)) + 1
         if blocks > MAX_BLOCKS:
@@ -182,6 +187,8 @@ def _stop(project: Path, state: dict[str, Any], session_file: Path, deadline: fl
         say({"decision": "block", "reason": reason})
         return 0
     state["blocks"] = 0
+    if surface_gaps and _hold_for_gaps(project, base, report, state, session_file, deadline, command, say):
+        return 0
     _save(session_file, state)
     if status == "inconclusive":
         problems = [f"{item['id']} ({item['status']}: {item['summary'][:80]})" for item in report["results"]
@@ -207,7 +214,8 @@ def _compared(project: Path, plan: Any, report: dict[str, Any], state: dict[str,
 
 
 def _stop_compared(project: Path, plan: Any, report: dict[str, Any], state: dict[str, Any], session_file: Path,
-                   deadline: float, mode: str, command: str, say: Any) -> int:
+                   deadline: float, mode: str, command: str, say: Any,
+                   surface_gaps: bool = False) -> int:
     comparison = _compared(project, plan, report, state, deadline)
     tally = comparison["counts"]
     mine = tally.get(baseline.NEW, 0) + tally.get(baseline.CHANGED, 0)
@@ -234,6 +242,8 @@ def _stop_compared(project: Path, plan: Any, report: dict[str, Any], state: dict
             reason = reason[:MAX_REASON] + "\n... (truncated)"
         say({"decision": "block", "reason": f"{reason}\nRerun: {details}"})
         return 0
+    if not mine and surface_gaps and _hold_for_gaps(project, plan.base, report, state, session_file, deadline, command, say):
+        return 0
     state["blocks"] = 0
     old_id = baseline.identity(comparison, baseline.INHERITED)
     parts = []
@@ -257,3 +267,27 @@ def _stop_compared(project: Path, plan: Any, report: dict[str, Any], state: dict
     _save(session_file, state)
     say({"systemMessage": f"hipson: checks still FAIL, stop allowed. {'; '.join(parts)}. Details: {details}"})
     return 0
+
+
+def _hold_for_gaps(project: Path, base: str, report: dict[str, Any], state: dict[str, Any], session_file: Path,
+                   deadline: float, command: str, say: Any) -> bool:
+    """Name changed behaviour that no test notices, at most once per session. True if the stop was held."""
+    seen = state.setdefault("gaps", {"held": False, "tree": "", "known": []})
+    remaining = deadline - time.monotonic()
+    if seen["held"] or seen["tree"] == report["fingerprint"] or remaining < 10:
+        return False
+    found = gaps.find(project, base, budget=min(GAP_SECONDS, remaining - 5), limit=GAP_PIECES, skip=set(seen["known"]))
+    seen["tree"] = report["fingerprint"]
+    seen["known"] = (seen["known"] + [item["id"] for item in found["pieces"] if item["verdict"] == "noticed"])[-200:]
+    chosen = gaps.unnoticed(found)
+    seen["held"] = bool(chosen)
+    _save(session_file, state)
+    if not chosen:
+        return False
+    say({"decision": "block", "reason": (
+        f"Hipson: the checks found nothing new, but no test notices {len(chosen)} part(s) of this change: with each one "
+        "undone the tests still pass. This is a question, not a bug report, and it is asked once. For each part: did the "
+        "task ask for it? If it alters behaviour the task did not mention, compare it with the documentation and restore "
+        "what was there. If it is wanted, add a focused test. If it only restructures code, leave it.\n\n"
+        + gaps.render(found, command, limit=4))})
+    return True

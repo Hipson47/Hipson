@@ -72,11 +72,11 @@ def _compare(project, base="HEAD", **kwargs):
     return compared, {re.sub(r"^.*::", "", item["id"]): item["verdict"] for item in compared["items"]}
 
 
-def _hook(project, event, session="s1", policy="baseline", **payload):
+def _hook(project, event, session="s1", policy="baseline", surface_gaps=False, **payload):
     out = io.StringIO()
     text = json.dumps({"cwd": str(project), "session_id": session, "source": "startup", **payload})
     assert hooks.run(event, client="claude", budget=120, mode="fast", stdin=io.StringIO(text), stdout=out,
-                     policy=policy) == 0
+                     policy=policy, surface_gaps=surface_gaps) == 0
     return json.loads(out.getvalue()) if out.getvalue().strip() else None
 
 

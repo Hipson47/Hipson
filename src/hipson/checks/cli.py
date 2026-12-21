@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hipson.checks import baseline, codeintel, gitutil, integrity, planner, regression, runner
+from hipson.checks import baseline, codeintel, gaps, gitutil, integrity, planner, regression, runner
 from hipson.checks import profile as profiles
 from hipson.checks.model import Status
 
@@ -83,7 +83,8 @@ def command_check(args: argparse.Namespace) -> int:
         header += f"\ncompared with {compared['base'][:12]}: {compared['verdict'].upper()} — " + ", ".join(
             f"{count} {name}" for name, count in compared["counts"].items())
         header += "\n" + baseline.render(compared) + "\n"
-    elif failed and plan.changed:
+    elif plan.changed and any(item["status"] == Status.FAILED.value for item in report["results"]
+                              if not item["id"].startswith(("integrity.", "api.openapi-diff", "python.schemathesis-rejects"))):
         report["notes"].append("failures may be older than your change: add --baseline to compare with the base revision")
     text = "\n".join([header, report["feedback"]] + [f"note: {note}" for note in report["notes"]])
     _emit(report, args.json, text)
@@ -102,6 +103,18 @@ def command_guard(args: argparse.Namespace) -> int:
 
 def command_prove(args: argparse.Namespace) -> int:
     project = project_root(args.project)
+    if args.gaps:
+        found = gaps.find(project, args.base, budget=args.budget)
+        text = f"hipson prove --gaps (base {found['base'][:12]}): {found['status'].upper()} — {found['summary']}"
+        _emit(found, args.json, "\n".join(filter(None, [text, gaps.render(found)])))
+        return EXIT.get(found["status"], 3)
+    if args.gap:
+        one = gaps.prove_gap(project, args.gap, args.tests, args.base)
+        text = f"hipson prove --gap {args.gap}: {one['status'].upper()} — {one['verdict']}: {one['summary']}"
+        if one.get("example"):
+            text += f"\n  smallest failing input: {one['example']}"
+        _emit(one, args.json, text)
+        return EXIT.get(one["status"], 3)
     report = regression.prove(project, args.base, args.tests or None, keep=args.keep)
     lines = [f"hipson prove (base {report['base']}): {report['status'].upper()} — {report['summary']}"]
     for item in report["results"]:
@@ -154,7 +167,7 @@ def command_hook(args: argparse.Namespace) -> int:
     from hipson.checks import hooks
 
     return hooks.run(args.hook_event, client=args.client, budget=args.budget, mode=args.mode,
-                     stdin=sys.stdin, stdout=sys.stdout, policy=args.policy)
+                     stdin=sys.stdin, stdout=sys.stdout, policy=args.policy, surface_gaps=args.gaps)
 
 
 def command_enable(args: argparse.Namespace) -> int:
@@ -163,7 +176,7 @@ def command_enable(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     result = activate.enable(project, clients=args.client or ["claude"], shared=args.shared, mcp=args.mcp,
                              agents_md=args.agents_md, dry_run=args.dry_run,
-                             stop_policy=args.stop_policy)
+                             stop_policy=args.stop_policy, surface_gaps=args.surface_gaps)
     _emit(result, args.json, activate.render(result))
     return 0 if not result.get("errors") else 1
 
@@ -210,6 +223,10 @@ def register(subparsers: Any) -> None:
     common(prove)
     prove.add_argument("tests", nargs="*", help="Test files (default: new or changed test files)")
     prove.add_argument("--keep", action="store_true", help="Keep the scratch base copy for inspection")
+    prove.add_argument("--gaps", action="store_true",
+                       help="List the parts of this change that no test notices (undoes each one in a scratch copy)")
+    prove.add_argument("--gap", metavar="ID", help="Run TESTS with and without one part listed by --gaps")
+    prove.add_argument("--budget", type=int, default=90, help="Seconds --gaps may take (default: 90)")
     prove.set_defaults(func=command_prove)
 
     code = subparsers.add_parser("code", help="Structural search/rewrite (ast-grep) and change impact")
@@ -245,6 +262,8 @@ def register(subparsers: Any) -> None:
     hook.add_argument("--mode", choices=planner.MODES, default="fast")
     hook.add_argument("--policy", choices=("strict", "baseline"), default="strict",
                       help="strict: every failure blocks; baseline: failures the session base already had do not")
+    hook.add_argument("--gaps", action="store_true", help="Before a stop is allowed, name once per session the parts of "
+                                                          "the change that no test notices")
     hook.set_defaults(func=command_hook)
 
     enable = subparsers.add_parser("enable", help="Activate verification hooks and the skill in this project "
@@ -259,6 +278,9 @@ def register(subparsers: Any) -> None:
     enable.add_argument("--stop-policy", choices=("strict", "baseline"), default="strict",
                         help="baseline: failures that already existed when the session began are shown once and do "
                              "not block the stop; new and changed failures still do (default: strict)")
+    enable.add_argument("--surface-gaps", action="store_true",
+                        help="Once per session, before a stop is allowed, name the parts of the change that no test "
+                             "notices (runs the affected tests in scratch copies)")
     enable.add_argument("--dry-run", action="store_true", help="Show what would change")
     enable.add_argument("--json", action="store_true")
     enable.set_defaults(func=command_enable)

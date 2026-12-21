@@ -13,7 +13,7 @@ replace built-in commands, and nothing is selected that the project does not alr
 from __future__ import annotations
 
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -207,6 +207,11 @@ def _python_checks(project: Path, component: Component, owned: list[str], mode: 
         else:
             spec.argv = [*py, "-m", "pytest"]
         specs.append(spec)
+        if contract and mode != "fast" and not spec.unavailable:
+            specs.append(replace(spec, id="python.schemathesis-rejects", internal="schemathesis-rejects",
+                                 argv=list(spec.argv), env={}, scope=list(spec.scope),
+                                 reason=f"input that {committed_docs[0]} forbids must not become accepted (compared with "
+                                        "the base)"))
     openapi_files = [path for path in owned if path.lower().endswith((".json", ".yaml", ".yml"))
                      and ("openapi" in path.lower() or "swagger" in path.lower())]
     for path in openapi_files:

@@ -46,6 +46,7 @@ CACHE_FILE = "baseline.json"
 CACHE_LIMIT = 40
 CACHE_SECONDS = 3600  # a base result can also depend on the clock or a service
 MAX_NODES = 40  # above this the change (or the environment) broke the suite broadly; replaying it all says little
+RELATIVE = ("integrity", "openapi-diff", "schemathesis-rejects")  # these already report only what the change did
 NEW, CHANGED, INHERITED, UNCERTAIN = "new", "changed", "inherited", "uncertain"
 
 # Files whose change makes the two runs incomparable: the same test may now mean something else.
@@ -486,7 +487,7 @@ def _compare_generic(spec: CheckSpec, result: CheckResult, project: Path, plan: 
         return Item(check=spec.id, component=spec.component, id=name, verdict=verdict, reason=reason,
                     evidence=evidence[:200], command=command)
 
-    if spec.internal in ("integrity", "openapi-diff"):
+    if spec.internal in RELATIVE:
         return [item(f"{found.path}:{found.line}" if found.path else spec.id, NEW, "this check only looks at your change",
                      found.message) for found in result.diagnostics] or [item(spec.id, NEW, "this check only looks at "
                                                                               "your change", result.summary)]
@@ -606,7 +607,7 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
         for result in failed:
             spec = specs.get((result.id, result.component))
             reason = blocker
-            own_change = spec is not None and spec.internal in ("integrity", "openapi-diff")
+            own_change = spec is not None and spec.internal in RELATIVE
             if not reason and spec is not None and not own_change:
                 config = _changed_inputs(project, pinned.base, plan.changed, spec.component)
                 reason = f"{config} changed, so runs before and after are not comparable" if config else ""

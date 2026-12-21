@@ -1,0 +1,518 @@
+"""Which parts of this change would no test notice? (`hipson prove --gaps`, `hipson prove --gap ID TESTS`)
+
+A green suite only says that the tests agree with the code. For every separable piece of the change this module
+undoes that piece in a scratch copy and runs the tests that import the file. If they still pass, nothing verifies
+the piece: it may be an unfinished test or an unintended change of behaviour. That is a fact about the tests. It
+is not evidence of a bug, and the report never says so.
+
+Two kinds of pieces, Python source only:
+- undo: one block of the diff goes back to its base version;
+- drop: one added statement with an effect that is easy to forget in tests is removed: an input check, a write or
+  commit, an ordering, a cache invalidation.
+
+Pieces that cannot be undone alone (the rest of the change needs them) are counted but not judged. Comments,
+docstrings, annotations, imports and log calls are ignored. The working tree is never modified.
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from queue import SimpleQueue
+from typing import Any
+
+from hipson.checks import codeintel, gitutil, regression, toolchain
+from hipson.checks.model import Status
+from hipson.checks.profile import Component, Profile, detect, is_test_path, list_files
+
+SCHEMA = "hipson.gaps/1"
+STATE_FILE = "gaps.json"
+MAX_PIECES = 16
+MAX_COPY_FILES = 20_000
+VALIDATION, PERSISTENCE, ORDERING, CACHE, LOGIC = "validation", "persistence", "ordering", "cache", "logic"
+
+_SQL_WRITE = re.compile(r"\b(INSERT\s+(OR\s+\w+\s+)?INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|REPLACE\s+INTO|MERGE\s+INTO)\b", re.I)
+_ORDER_BY = re.compile(r"\s+ORDER\s+BY\s+[\w.\"`]+(\s+(ASC|DESC))?(\s*,\s*[\w.\"`]+(\s+(ASC|DESC))?)*", re.I)
+_CATEGORY = (
+    (CACHE, re.compile(r"cache|invalidat|memoi|\bexpire", re.I)),
+    (ORDERING, re.compile(r"\bORDER\s+BY\b|\bsorted\(|\.sort\(|\.order_by\(|\breverse=|\breversed\(", re.I)),
+    (PERSISTENCE, re.compile(_SQL_WRITE.pattern + r"|\.(commit|rollback|save|flush|delete|bulk_create|add|add_all|"
+                             r"insert|write|write_text|write_bytes|unlink|rename|replace_one|update_one)\(", re.I)),
+    (VALIDATION, re.compile(r"\braise\b|HTTPException|\babort\(|validator|\bField\(|\bassert\b")),
+)
+_EFFECTS = {"commit", "rollback", "save", "flush", "delete", "add", "add_all", "bulk_create", "insert", "unlink", "write",
+            "write_text", "write_bytes", "clear", "pop", "invalidate", "expire", "cache_clear", "sort", "discard", "remove",
+            "execute", "executemany", "update"}
+_LOG_CALL = re.compile(r"^(log|logger|logging|_log|_logger|self\.log|self\.logger|self\._logger|print|warnings)\b")
+
+
+@dataclass
+class Piece:
+    path: str
+    line: int  # in the current file
+    kind: str  # undo | drop
+    category: str
+    added: list[str]
+    removed: list[str]
+    mutated: str  # the whole file without this piece
+    id: str = ""
+    verdict: str = "not-run"  # unnoticed | noticed | dependent | no-tests | not-run
+    detail: str = ""
+    tests: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        text = "\0".join([self.path, self.kind, *self.added, "\1", *self.removed])
+        self.id = "g" + hashlib.sha256(text.encode()).hexdigest()[:6]
+
+    def public(self) -> dict[str, Any]:
+        return {"id": self.id, "path": self.path, "line": self.line, "kind": self.kind, "category": self.category,
+                "size": max(1, len(self.added)), "added": self.added[:8], "removed": self.removed[:8], "verdict": self.verdict, "detail": self.detail,
+                "tests": self.tests[:10]}
+
+
+# ---------------------------------------------------------------------------- finding the pieces
+
+class _Meaning(ast.NodeTransformer):
+    """Reduce a module to what can change behaviour: no docstrings, annotations, imports or log calls."""
+
+    def _body(self, node: Any) -> Any:
+        self.generic_visit(node)
+        kept = [item for item in node.body if not isinstance(item, ast.Import | ast.ImportFrom)
+                and not (isinstance(item, ast.Expr) and (isinstance(item.value, ast.Constant) or _is_log(item.value)))]
+        node.body = kept or [ast.Pass()]
+        return node
+
+    visit_Module = visit_ClassDef = visit_If = visit_For = visit_While = visit_With = visit_Try = _body
+
+    def visit_FunctionDef(self, node: Any) -> Any:
+        node.returns = None
+        for argument in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]:
+            argument.annotation = None
+        return self._body(node)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+
+def _is_log(node: ast.expr) -> bool:
+    return isinstance(node, ast.Call) and bool(_LOG_CALL.match(ast.unparse(node.func)))
+
+
+def _meaning(text: str) -> str | None:
+    try:
+        return ast.dump(_Meaning().visit(ast.parse(text)))
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+def _categorize(added: list[str], removed: list[str] | None = None) -> str:
+    """By what differs: a cache that both versions of a line mention is not what the change is about."""
+    now, before = "\n".join(added), "\n".join(removed or [])
+    return next((name for name, pattern in _CATEGORY
+                 if len(pattern.findall(now)) != len(pattern.findall(before))), LOGIC)
+
+
+def _imports(tree: ast.Module) -> dict[str, str]:
+    """Top-level imported names and the statement that provides each."""
+    found: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found[alias.asname or alias.name.split(".")[0]] = ast.unparse(ast.Import([alias]))
+        elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+            for alias in node.names:
+                found[alias.asname or alias.name] = ast.unparse(ast.ImportFrom(node.module, [alias], node.level))
+    return found
+
+
+def _with_imports(mutated: str, old: str) -> str:
+    """Bring back imports that only the undone lines need, so removing one is not mistaken for a dependency."""
+    try:
+        tree, before = ast.parse(mutated), ast.parse(old)
+    except (SyntaxError, ValueError):
+        return mutated
+    present = _imports(tree)
+    used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    missing = [text for name, text in _imports(before).items() if name in used and name not in present]
+    if not missing:
+        return mutated
+    after = max((node.end_lineno or 0 for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom)), default=0)
+    lines = mutated.splitlines(keepends=True)
+    return "".join([*lines[:after], *(text + "\n" for text in dict.fromkeys(missing)), *lines[after:]])
+
+
+def _undo_pieces(path: str, old: str, new: str) -> list[Piece]:
+    before, after = old.splitlines(keepends=True), new.splitlines(keepends=True)
+    codes = [code for code in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
+             if code[0] != "equal"]
+    current = _meaning(new)
+    found: list[Piece] = []
+
+    def piece(group: list[Any]) -> Piece | None:
+        result, position = [], 0
+        for _tag, i1, i2, j1, j2 in group:
+            result += after[position:j1] + before[i1:i2]
+            position = j2
+        mutated = _with_imports("".join(result + after[position:]), old)
+        meaning = _meaning(mutated)
+        if meaning is None:
+            return None
+        added = [line.rstrip() for code in group for line in after[code[3]:code[4]] if line.strip()]
+        removed = [line.rstrip() for code in group for line in before[code[1]:code[2]] if line.strip()]
+        return Piece(path, group[0][3] + 1, "undo", "" if meaning == current else _categorize(added, removed),
+                     added, removed, mutated)
+
+    pending: list[Any] = []  # neighbours that only parse when undone together
+    for code in codes:
+        single = piece([code])
+        if single is not None:
+            found.append(single)
+            continue
+        pending.append(code)
+        combined = piece(pending)
+        if combined is not None:
+            found.append(combined)
+            pending = []
+    return [item for item in found if item.category]
+
+
+def _drop_pieces(path: str, new: str, added_lines: set[int]) -> list[Piece]:
+    lines = new.splitlines(keepends=True)
+    try:
+        tree = ast.parse(new)
+    except (SyntaxError, ValueError):
+        return []
+    found: list[Piece] = []
+
+    def drop(node: ast.stmt, category: str) -> None:
+        start = min([node.lineno, *[item.lineno for item in getattr(node, "decorator_list", [])]])
+        end = node.end_lineno or node.lineno
+        indent = re.match(r"\s*", lines[start - 1])
+        mutated = "".join([*lines[:start - 1], (indent.group(0) if indent else "") + "pass\n", *lines[end:]])
+        if _meaning(mutated) not in (None, _meaning(new)):
+            found.append(Piece(path, start, "drop", category, [line.rstrip() for line in lines[start - 1:end]], [], mutated))
+
+    def rewrite(node: ast.expr, text: str) -> None:
+        if node.end_lineno != node.lineno or node.end_col_offset is None:
+            return
+        raw = lines[node.lineno - 1].encode()
+        changed = (raw[:node.col_offset] + text.encode() + raw[node.end_col_offset:]).decode()
+        mutated = "".join([*lines[:node.lineno - 1], changed, *lines[node.lineno:]])
+        if _meaning(mutated) not in (None, _meaning(new)):
+            found.append(Piece(path, node.lineno, "drop", ORDERING, [lines[node.lineno - 1].rstrip()], [], mutated))
+
+    for node in ast.walk(tree):
+        if getattr(node, "lineno", 0) not in added_lines:
+            continue
+        if isinstance(node, ast.If) and not node.orelse and isinstance(node.body[-1], ast.Raise):
+            drop(node, VALIDATION)
+        elif isinstance(node, ast.FunctionDef) and any("validator" in ast.unparse(item) for item in node.decorator_list):
+            drop(node, VALIDATION)
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            called = node.value.func
+            if isinstance(called, ast.Attribute) and called.attr in _EFFECTS and not _is_log(node.value):
+                text = ast.unparse(node)
+                category = _categorize([text])
+                if called.attr in ("execute", "executemany") and not _SQL_WRITE.search(text):
+                    continue
+                drop(node, PERSISTENCE if category in (LOGIC, VALIDATION) else category)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and _ORDER_BY.search(node.value):
+            source = ast.get_source_segment(new, node)
+            if source and "\n" not in source:
+                rewrite(node, _ORDER_BY.sub("", source))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "sorted" and node.args
+              and (argument := ast.get_source_segment(new, node.args[0]))):
+            rewrite(node, f"list({argument})")
+    return found
+
+
+def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
+    """Every separable piece of the change in Python source files, most telling first."""
+    found: list[Piece] = []
+    for path in changed:
+        if not path.endswith(".py") or is_test_path(path) or not (project / path).is_file():
+            continue
+        try:
+            new = (project / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        old = gitutil.show(project, base, path)
+        before = (old or "").splitlines()
+        added: set[int] = set()
+        for tag, _i1, _i2, j1, j2 in difflib.SequenceMatcher(None, before, new.splitlines(), autojunk=False).get_opcodes():
+            if tag != "equal":
+                added.update(range(j1 + 1, j2 + 1))
+        if old is not None:
+            found += _undo_pieces(path, old, new)
+        found += _drop_pieces(path, new, added)
+    unique: dict[str, Piece] = {}
+    for item in found:
+        unique.setdefault(item.path + "\0" + item.mutated, item)
+    # behaviour that existed on the base and was removed or altered first, then named effects, then the rest
+    return sorted(unique.values(), key=lambda item: (not item.removed, item.category == LOGIC, item.kind == "drop"))
+
+
+# ---------------------------------------------------------------------------- running tests without a piece
+
+class _Copies:
+    """A few scratch copies of the current tree, reused between runs. Ignored files are not copied."""
+
+    def __init__(self, project: Path, components: set[str], count: int) -> None:
+        self.project = project
+        self.scratch = Path(tempfile.mkdtemp(prefix="hipson-gaps-")).resolve()
+        self.free: SimpleQueue[Path] = SimpleQueue()
+        files = list_files(project)[0]
+        if len(files) > MAX_COPY_FILES:
+            raise RuntimeError(f"{len(files)} files are too many to copy")
+        for index in range(count):
+            tree = self.scratch / str(index) / "tree"
+            for name in files:
+                source = project / name
+                if source.is_file() and not source.is_symlink():
+                    (tree / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, tree / name)
+            regression.link_environments(project, tree, components)
+            self.free.put(tree)
+
+    def run(self, component: Component, tests: list[str], change: tuple[str, str] | None,
+            timeout: float, *, first_failure: bool = True) -> regression.Run:
+        tree = self.free.get()
+        original = b""
+        try:
+            if change is not None:
+                original = (tree / change[0]).read_bytes()
+                (tree / change[0]).write_bytes(change[1].encode())
+            argv, env = regression.command(component, self.project, tree, tests)
+            if first_failure:
+                argv.insert(argv.index("pytest") + 1, "-x")
+            env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(tree.parent / "hypothesis")
+            return regression.run(argv, tree / component.root, env, timeout=timeout)
+        finally:
+            if change is not None:
+                (tree / change[0]).write_bytes(original)
+            self.free.put(tree)
+
+    def close(self) -> None:
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+
+def _affected(project: Path, profile: Profile, path: str, changed: list[str]) -> list[str]:
+    tests = codeintel.python_impact(project, profile, [path])["affected_tests"]
+    return sorted(tests, key=lambda test: (test not in changed, test))  # tests of this change notice first
+
+
+def _owner(profile: Profile, path: str) -> Component | None:
+    component = regression.component_for(path, profile.components)
+    return component if component is not None and component.ecosystem == "python" else None
+
+
+def find(project: Path, base: str = "HEAD", *, budget: float = 90, limit: int = MAX_PIECES,
+         skip: set[str] | None = None) -> dict[str, Any]:
+    """Undo each piece of the change in a copy and report the ones the affected tests do not notice."""
+    project = project.resolve()
+    started = time.monotonic()
+    resolved = gitutil.resolve_ref(project, base)
+    if resolved is None:
+        return _report(Status.NOT_APPLICABLE, f"unknown base revision {base}", base, [], started)
+    changed = gitutil.changed_files(project, resolved)
+    found = [item for item in pieces(project, resolved, changed) if item.id not in (skip or set())]
+    if not found:
+        return _report(Status.NOT_APPLICABLE, "the change alters no Python behaviour that can be undone piece by piece",
+                       resolved, [], started)
+    profile = detect(project)
+    jobs: list[tuple[Piece, Component, list[str]]] = []
+    for item in found[:limit]:
+        component = _owner(profile, item.path)
+        if component is None or not component.tools.get("pytest"):
+            item.detail = "no pytest component owns this file"
+            continue
+        item.tests = _affected(project, profile, item.path, changed)
+        if not item.tests:
+            item.verdict, item.detail = "no-tests", "no test file imports this module"
+            continue
+        prefix = "" if component.root == "." else component.root + "/"
+        jobs.append((item, component, [f"{prefix}{test.removeprefix(prefix)}" for test in item.tests]))
+    problem = ""
+    if jobs:
+        problem = _run_jobs(project, jobs, started + budget)
+    report = _report(*_summarize(found, limit, problem), resolved, found[:limit], started)
+    _remember(project, resolved, found)
+    return report
+
+
+def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], deadline: float) -> str:
+    controls = {component.root: (component, tests) for _, component, tests in jobs}
+    workers = max(1, min(4, (os.cpu_count() or 2) // 2, len(jobs) + len(controls)))
+    try:
+        copies = _Copies(project, {component.root for _, component, _ in jobs}, workers)
+    except (OSError, RuntimeError) as exc:
+        return f"the tree could not be copied: {exc}"
+    try:
+        tree = copies.scratch / "0" / "tree"
+        for component, _ in controls.values():
+            python = toolchain.python_for(project / component.root, project) or ["python3"]
+            outside = regression.probe_imports(python, tree / component.root, tree)
+            if outside:
+                return outside
+
+        def judge(job: tuple[Piece, Component, list[str]]) -> None:
+            item, component, tests = job
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                item.detail = "no time left"
+                return
+            run = copies.run(component, tests, (item.path, item.mutated), remaining)
+            if run.code == 0:
+                item.verdict = "unnoticed"
+                item.detail = f"without it {len(run.passed)} test(s) in {len(tests)} file(s) still pass"
+            elif run.code is None:
+                item.detail = "the tests did not finish" if deadline - time.monotonic() <= 1 else "no test runner"
+            elif regression.interface_only(run):
+                item.verdict, item.detail = "dependent", "the rest of the change needs it, so it cannot be judged alone"
+            else:
+                item.verdict, item.detail = "noticed", f"{run.failed[0] if run.failed else 'a test'} fails without it"
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            clean = [pool.submit(copies.run, component, tests, None, max(1.0, deadline - time.monotonic()))
+                     for component, tests in controls.values()]
+            list(pool.map(judge, jobs))
+            bad = [run for run in (future.result() for future in clean) if run.code != 0]
+        if bad and any(item.verdict == "noticed" for item, _, _ in jobs):
+            for item, _, _ in jobs:
+                if item.verdict == "noticed":
+                    item.verdict, item.detail = "not-run", "the tests do not pass in an unchanged copy of the tree"
+            return "the affected tests do not pass in an unchanged copy of the tree" + (
+                f" ({bad[0].failed[0]})" if bad[0].failed else "")
+        return ""
+    finally:
+        copies.close()
+
+
+def _summarize(found: list[Piece], limit: int, problem: str) -> tuple[Status, str]:
+    missed = unnoticed({"pieces": [item.public() for item in found]})
+    noticed = sum(item.verdict == "noticed" for item in found)
+    unjudged = sum(item.verdict in ("dependent", "not-run") for item in found)
+    tail = f"{noticed} noticed" + (f", {unjudged} not judged" if unjudged else "") + (f"; {problem}" if problem else "")
+    if missed:
+        return Status.INCONCLUSIVE, f"no test notices {len(missed)} of {len(found)} pieces of this change ({tail})"
+    if noticed and not problem and all(item.verdict != "not-run" for item in found[:limit]):
+        return Status.PASSED, f"the tests notice every piece that can be judged alone ({tail})"
+    return Status.INCONCLUSIVE, f"the change could not be judged ({tail})"
+
+
+def _report(status: Status, summary: str, base: str, found: list[Piece], started: float) -> dict[str, Any]:
+    return {"schema": SCHEMA, "status": status.value, "summary": summary, "base": base,
+            "pieces": [item.public() for item in found], "duration_ms": int((time.monotonic() - started) * 1000)}
+
+
+def _remember(project: Path, base: str, found: list[Piece]) -> None:
+    """Keep the undone versions so `--gap ID` also works after the tests, or the code, moved on."""
+    path = gitutil.state_dir(project) / STATE_FILE
+    data = {"schema": SCHEMA, "base": base, "pieces": {item.id: {
+        "path": item.path, "line": item.line, "category": item.category, "kind": item.kind, "added": item.added,
+        "removed": item.removed, "mutated": item.mutated,
+        "current": hashlib.sha256((project / item.path).read_bytes()).hexdigest()} for item in found}}
+    try:
+        gitutil.write_atomic(path, json.dumps(data))
+    except OSError:
+        pass
+
+
+def unnoticed(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pieces no test notices, without statements that lie inside a larger unnoticed block."""
+    chosen = [item for item in report["pieces"] if item["verdict"] in ("unnoticed", "no-tests")]
+    blocks = [item for item in chosen if item["kind"] == "undo"]
+    return [item for item in chosen if item["kind"] == "undo" or not any(
+        block["path"] == item["path"] and block["line"] <= item["line"] < block["line"] + block["size"] for block in blocks)]
+
+
+def render(report: dict[str, Any], command: str = "hipson", *, limit: int = 5) -> str:
+    lines = []
+    chosen = unnoticed(report)
+    for item in chosen[:limit]:
+        what = "added check or effect" if item["kind"] == "drop" else "changed behaviour"
+        lines.append(f"  {item['id']} [{item['category']}] {item['path']}:{item['line']} {what}: {item['detail']}")
+        lines += [f"      - {line.strip()[:140]}" for line in item["removed"][:4]]
+        lines += [f"      + {line.strip()[:140]}" for line in item["added"][:4]]
+    if len(chosen) > limit:
+        lines.append(f"  ... {len(chosen) - limit} more")
+    if chosen:
+        lines.append("  This says something about the tests, not that the code is wrong. If the behaviour is intended, add a "
+                     "focused test; if not, undo it.")
+        lines.append(f"  Check a test with: {command} prove --gap {chosen[0]['id']} TEST_FILE[::TEST]")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------- does this test close the gap?
+
+def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, timeout: float = 600) -> dict[str, Any]:
+    """Run `tests` with and without one piece of the change."""
+    project = project.resolve()
+
+    def result(status: Status, verdict: str, summary: str, **extra: Any) -> dict[str, Any]:
+        return {"schema": SCHEMA, "gap": gap, "status": status.value, "verdict": verdict, "summary": summary,
+                "tests": tests, **extra}
+
+    try:
+        stored = json.loads((gitutil.state_dir(project) / STATE_FILE).read_text(encoding="utf-8"))["pieces"].get(gap)
+    except (OSError, ValueError, KeyError, AttributeError):
+        stored = None
+    resolved = gitutil.resolve_ref(project, base)
+    changed = gitutil.changed_files(project, resolved) if resolved else []
+    live = next((item for item in pieces(project, resolved, changed) if item.id == gap), None) if resolved else None
+    path = live.path if live else (stored or {}).get("path", "")
+    if not path:
+        return result(Status.NOT_APPLICABLE, "unknown", f"no piece {gap}; list them with `hipson prove --gaps`")
+    if not tests:
+        tests = [item for item in changed if is_test_path(item) and (project / item).is_file()
+                 and PurePosixPath(item).name not in ("conftest.py", "__init__.py")]
+    missing = [item for item in tests if not (project / item.split("::", 1)[0]).is_file()]
+    if missing or not tests:
+        return result(Status.INCONCLUSIVE, "no-test", f"{missing[0]}: no such test file" if missing else "name a test file")
+    profile = detect(project)
+    component = _owner(profile, tests[0])
+    if component is None:
+        return result(Status.INCONCLUSIVE, "no-test", f"{tests[0]} belongs to no Python component")
+    copies = _Copies(project, {component.root}, 1)
+    try:
+        now = copies.run(component, tests, None, timeout, first_failure=False)
+        without = copies.run(component, tests, (live.path, live.mutated), timeout, first_failure=False) if live else None
+    finally:
+        copies.close()
+    evidence = {"failed_now": now.failed[:10], "failed_without": without.failed[:10] if without else [],
+                "example": _example(now if now.code else without)}
+    if now.code is None or (without is not None and without.code is None):
+        return result(Status.INCONCLUSIVE, "not-run", "the tests did not finish", **evidence)
+    if without is None:
+        if now.code == 0:
+            return result(Status.PASSED, "resolved", f"{path} no longer contains this piece and the test passes", **evidence)
+        return result(Status.FAILED, "current-fails", f"{path} no longer contains this piece, but the test fails", **evidence)
+    if now.code == 0 and without.code == 0:
+        return result(Status.FAILED, "not-detected", "the test passes with and without this piece, so it does not check it",
+                      **evidence)
+    if now.code == 0:
+        if regression.interface_only(without):
+            return result(Status.INCONCLUSIVE, "interface", "without this piece the test cannot run at all", **evidence)
+        return result(Status.PASSED, "covered", "the test passes now and fails without this piece: it is verified", **evidence)
+    if regression.interface_only(now):
+        return result(Status.INCONCLUSIVE, "interface", "the test does not reach an assertion on the current tree", **evidence)
+    if without.code == 0:
+        return result(Status.FAILED, "regression", "the test fails now and passes without this piece: if the test states what "
+                                                   "you want, this piece breaks it", **evidence)
+    return result(Status.FAILED, "current-fails", "the test fails with and without this piece", **evidence)
+
+
+def _example(run: regression.Run | None) -> str:
+    if run is None:
+        return ""
+    match = re.search(r"^E?\s*(?:Falsifying example|Failing test case): (.*?\n\s*E?\s*\))", run.output, re.MULTILINE | re.DOTALL)
+    return " ".join(re.sub(r"^E\s", "", match.group(1), flags=re.MULTILINE).split())[:400] if match else ""

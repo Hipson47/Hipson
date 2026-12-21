@@ -813,12 +813,12 @@ def test_prove_does_not_count_setup_errors_or_empty_collection_as_detection(tmp_
         report = regression.prove(project, "HEAD", ["tests/test_fixture.py"])
     assert report["results"][0]["verdict"] == "not-detected", report  # conftest overlaid: passes on base too
     setup_only = regression.Run(code=1, output="ERROR tests/test_x.py::test_x - fixture 'f' not found\n")
-    assert regression._interface_only(setup_only, "python")
+    assert regression.interface_only(setup_only, "python")
     for code in (3, 5):
-        assert regression._interface_only(regression.Run(code=code, output="no tests ran in 0.01s"), "python")
+        assert regression.interface_only(regression.Run(code=code, output="no tests ran in 0.01s"), "python")
     rust = regression.Run(code=101, output="error[E0599]: no method named `mul` found\nerror: could not compile `x`\n")
-    assert regression._interface_only(rust, "rust")
+    assert regression.interface_only(rust, "rust")
     js = regression.Run(code=1, output="TypeError: mul is not a function\n  const expected = 6;\n Unexpected token\n")
-    assert regression._interface_only(js, "node")
+    assert regression.interface_only(js, "node")
     js_assert = regression.Run(code=1, output="AssertionError: expected 5 to be 6 // Object.is equality\n")
-    assert not regression._interface_only(js_assert, "node")
+    assert not regression.interface_only(js_assert, "node")

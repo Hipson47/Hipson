@@ -1,0 +1,181 @@
+"""Unverified parts of a change (`hipson prove --gaps`), on disposable projects under tmp_path."""
+
+import re
+from unittest.mock import patch
+
+import pytest
+
+from hipson.checks import cli, gaps, gitutil, regression, runner
+from tests.test_checks import _repo
+from tests.test_checks_baseline import FILES, _edit, _hook, _project_python  # noqa: F401 - fixture used by name
+
+NOTES = '''"""A small note store. Notes are never lost when a tag is removed, and listings are ordered by title."""
+
+
+class Notes:
+    def __init__(self):
+        self.rows = {}
+        self.cache = {}
+
+    def add(self, title, tag):
+        if not title:
+            raise ValueError("a title is required")
+        self.rows[title] = tag
+        self.cache.pop(tag, None)
+
+    def by_tag(self, tag):
+        if tag not in self.cache:
+            self.cache[tag] = sorted(title for title, value in self.rows.items() if value == tag)
+        return self.cache[tag]
+
+    def remove_tag(self, tag):
+        for title, value in self.rows.items():
+            if value == tag:
+                self.rows[title] = ""
+        self.cache.pop(tag, None)
+'''
+TEST_NOTES = '''from shop.notes import Notes
+
+
+def test_add_and_list():
+    notes = Notes()
+    notes.add("b", "x")
+    assert notes.by_tag("x") == ["b"]
+
+
+def test_remove_tag():
+    notes = Notes()
+    notes.add("b", "x")
+    notes.remove_tag("x")
+    assert notes.by_tag("x") == []
+'''
+GREEN = {**FILES, "shop/stock.py": FILES["shop/stock.py"].replace("- qty - 1", "- qty"), "shop/notes.py": NOTES,
+         "tests/test_notes.py": TEST_NOTES}
+pytestmark = pytest.mark.usefixtures("_project_python")
+
+CASES = {  # class of defect: (original, defective, focused test written by a person)
+    "cache": ("        self.rows[title] = tag\n        self.cache.pop(tag, None)\n", "        self.rows[title] = tag\n",
+              "def test_focus():\n    n = Notes()\n    n.add('a', 'x')\n    n.by_tag('x')\n    n.add('b', 'x')\n"
+              "    assert n.by_tag('x') == ['a', 'b']\n"),
+    "validation": ("        if not title:\n            raise ValueError(\"a title is required\")\n", "",
+                   "import pytest\n\n\ndef test_focus():\n    with pytest.raises(ValueError):\n        Notes().add('', 'x')\n"),
+    "ordering": ("sorted(title for title, value in self.rows.items() if value == tag)",
+                 "[title for title, value in self.rows.items() if value == tag]",
+                 "def test_focus():\n    n = Notes()\n    n.add('b', 'x')\n    n.add('a', 'x')\n"
+                 "    assert n.by_tag('x') == ['a', 'b']\n"),
+}
+
+
+@pytest.mark.parametrize("category", CASES)
+def test_a_silent_regression_is_named_then_proven_then_resolved(tmp_path, category):
+    original, defective, focus = CASES[category]
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", original, defective)
+    plan, _ = cli.build_check_plan(project, "standard", "HEAD")
+    assert runner.run_plan(plan, project)["status"] == "passed"  # the ordinary suite does not see it
+
+    found = gaps.find(project)
+    chosen = gaps.unnoticed(found)
+    assert [item["category"] for item in chosen] == [category] and found["status"] == "inconclusive"
+    assert "not that the code is wrong" in gaps.render(found)
+
+    (project / "tests" / "test_focus.py").write_text("from shop.notes import Notes\n\n\n" + focus, encoding="utf-8")
+    gap = chosen[0]["id"]
+    assert gaps.prove_gap(project, gap, ["tests/test_focus.py"])["verdict"] == "regression"
+    assert regression.prove(project)["results"][0]["verdict"] == "regression"
+    weak = gaps.prove_gap(project, gap, ["tests/test_notes.py"])
+    assert weak["verdict"] == "not-detected" and weak["status"] == "failed"
+
+    _edit(project, "shop/notes.py", defective, original) if defective else (
+        project / "shop" / "notes.py").write_text(NOTES, encoding="utf-8")
+    assert gaps.prove_gap(project, gap, ["tests/test_focus.py"])["verdict"] == "resolved"
+
+
+def test_a_verified_change_and_edits_without_behaviour_raise_nothing(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "    def remove_tag(self, tag):\n",
+          "    def remove_tag(self, tag: str) -> None:\n        # keeps the notes\n        \"\"\"Forget a tag.\"\"\"\n")
+    assert gaps.find(project)["status"] == "not_applicable"
+    _edit(project, "shop/stock.py", "return code.upper()", "return code.strip().upper()")
+    _edit(project, "tests/test_stock.py", 'label("a") == "A"', 'label(" a") == "A"')
+    found = gaps.find(project)
+    assert found["status"] == "passed" and not gaps.unnoticed(found)
+
+
+def test_new_code_is_checked_statement_by_statement(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "    def remove_tag(self, tag):\n", """    def rename(self, old, new):
+        if new in self.rows:
+            raise ValueError("title taken")
+        self.rows[new] = self.rows.pop(old)
+        self.cache.clear()
+
+    def remove_tag(self, tag):
+""")
+    (project / "tests" / "test_rename.py").write_text(
+        "from shop.notes import Notes\n\n\ndef test_rename():\n    n = Notes()\n    n.add('a', 'x')\n"
+        "    n.rename('a', 'b')\n    assert n.by_tag('x') == ['b']\n", encoding="utf-8")
+    chosen = gaps.unnoticed(gaps.find(project))
+    assert {(item["kind"], item["category"]) for item in chosen} == {("drop", "validation"), ("drop", "cache")}
+    test = project / "tests" / "test_rename.py"
+    test.write_text(test.read_text(encoding="utf-8") + "\n\ndef test_taken():\n    import pytest\n    n = Notes()\n"
+                    "    n.add('a', 'x')\n    n.add('b', 'x')\n    with pytest.raises(ValueError):\n"
+                    "        n.rename('a', 'b')\n", encoding="utf-8")
+    guard = next(item["id"] for item in chosen if item["category"] == "validation")
+    assert gaps.prove_gap(project, guard, ["tests/test_rename.py"])["verdict"] == "covered"
+
+
+def test_a_broken_copy_missing_tests_or_no_time_is_never_reported_as_verified(tmp_path):
+    project = _repo(tmp_path, {**GREEN, ".gitignore": "__pycache__/\n.hypothesis/\nlocal.txt\n",
+                               "tests/test_local.py": "from pathlib import Path\nimport shop.notes\n\n\ndef test_local():\n"
+                                                      "    assert Path('local.txt').read_text()\n"})
+    (project / "local.txt").write_text("x", encoding="utf-8")  # ignored, so it is not in the scratch copy
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = None")
+    found = gaps.find(project)
+    assert found["status"] == "inconclusive" and "unchanged copy" in found["summary"]
+    assert not any(item["verdict"] == "noticed" for item in found["pieces"])
+    assert gaps.find(project, budget=0)["status"] == "inconclusive"
+    (project / "shop" / "lonely.py").write_text("def f(x):\n    if x:\n        raise ValueError\n", encoding="utf-8")
+    assert "no-tests" in {item["verdict"] for item in gaps.find(project)["pieces"]}
+    assert gaps.prove_gap(project, "g000000", ["tests/test_notes.py"])["status"] == "not_applicable"
+
+
+def test_the_working_tree_is_not_modified_and_scratch_copies_are_removed(tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "self.rows[title] = \"\"", "self.rows[title] = None")
+    monkeypatch.setattr(gaps.tempfile, "mkdtemp", lambda prefix: str(_made(scratch / prefix)))
+    before = gitutil.fingerprint(project)
+    gaps.find(project)
+    assert gitutil.fingerprint(project) == before and not list(scratch.iterdir())
+
+
+def _made(path):
+    path.mkdir()
+    return path
+
+
+# ---------------------------------------------------------------- once per session in the stop hook
+
+def test_the_stop_hook_asks_about_gaps_once_and_only_when_enabled(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _hook(project, "session-start")
+    _edit(project, "shop/notes.py", "        self.rows[title] = tag\n        self.cache.pop(tag, None)\n",
+          "        self.rows[title] = tag\n")
+    assert "decision" not in _hook(project, "stop")
+    asked = _hook(project, "stop", surface_gaps=True)
+    assert asked["decision"] == "block" and "not a bug report" in asked["reason"]
+    assert re.search(r"g[0-9a-f]{6} \[cache\] shop/notes.py", asked["reason"])
+    again = _hook(project, "stop", surface_gaps=True)
+    assert "decision" not in again and "passed" in again["systemMessage"]
+
+
+def test_the_stop_hook_does_not_repeat_the_analysis_of_an_unchanged_tree(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", "return code.upper()", "return code.strip().upper()")
+    _edit(project, "tests/test_stock.py", 'label("a") == "A"', 'label(" a") == "A"')
+    assert "decision" not in _hook(project, "stop", surface_gaps=True)
+    with patch.object(gaps, "find", side_effect=AssertionError("ran again")):
+        assert "decision" not in _hook(project, "stop", surface_gaps=True)

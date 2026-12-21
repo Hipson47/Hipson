@@ -64,7 +64,7 @@ def extract_base(project: Path, base: str, destination: Path) -> None:
         archive.extractall(destination, filter="data")
 
 
-def _component_for(path: str, components: list[Component]) -> Component | None:
+def component_for(path: str, components: list[Component]) -> Component | None:
     best: Component | None = None
     for component in components:
         root = component.root
@@ -74,7 +74,7 @@ def _component_for(path: str, components: list[Component]) -> Component | None:
     return best
 
 
-def _command(component: Component, project: Path, tree: Path, tests: list[str]) -> tuple[list[str], dict[str, str]]:
+def command(component: Component, project: Path, tree: Path, tests: list[str]) -> tuple[list[str], dict[str, str]]:
     base = tree / component.root
     relative = [str(PurePosixPath(path).relative_to(component.root)) if component.root != "." else path
                 for path in tests]
@@ -101,11 +101,11 @@ def _command(component: Component, project: Path, tree: Path, tests: list[str]) 
     raise ValueError(f"no test runner for {component.ecosystem}")
 
 
-def _run(argv: list[str], cwd: Path, env: dict[str, str]) -> Run:
+def run(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = TIMEOUT) -> Run:
     from hipson.checks.runner import run_process
 
     full_env = {**os.environ, **env}
-    code, output, error = run_process(argv, cwd=str(cwd), timeout=TIMEOUT, env=full_env)
+    code, output, error = run_process(argv, cwd=str(cwd), timeout=timeout, env=full_env)
     if error == "missing":
         return Run(code=None, output=output)
     return Run(code=code, output=output, failed=sorted(set(_FAILED_NODE.findall(output))),
@@ -132,8 +132,8 @@ def probe_imports(python: list[str], base: Path, tree: Path) -> str:
     if not packages:
         return ""
     code = "import importlib, sys\nfor name in sys.argv[1:]:\n    print(importlib.import_module(name).__file__)"
-    run = _run([*python, "-c", code, *packages], base, env)
-    if run.code != 0:
+    probe = run([*python, "-c", code, *packages], base, env)
+    if probe.code != 0:
         return ""
     inside = tree.resolve()  # compare real paths: on macOS the temp dir /var/... is /private/var/...
 
@@ -144,7 +144,7 @@ def probe_imports(python: list[str], base: Path, tree: Path) -> str:
             return True
         return False
 
-    imported = [line.strip() for line in run.output.splitlines() if line.strip() and os.path.isabs(line.strip())]
+    imported = [line.strip() for line in probe.output.splitlines() if line.strip() and os.path.isabs(line.strip())]
     outside = [line for line in imported if is_outside(line)]
     return f"base run would import {outside[0]} (outside the base copy)" if outside else ""
 
@@ -170,7 +170,7 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
         path = _test_file(test)
         if not (project / path).is_file():
             return _report(Status.INCONCLUSIVE, f"{path}: no such test file", base, selected, [])
-        component = _component_for(path, profile.components)
+        component = component_for(path, profile.components)
         if component is None:
             return _report(Status.INCONCLUSIVE, f"{path} belongs to no detected component", base, selected, [])
         groups.setdefault(component.root, []).append(test)
@@ -197,15 +197,15 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
         link_environments(project, tree, set(groups))
         for root, paths in groups.items():
             component = components[root]
-            argv, env = _command(component, project, tree, paths)
+            argv, env = command(component, project, tree, paths)
             if component.ecosystem == "python":
                 problem = probe_imports(argv[:argv.index("-m")], tree / root, tree)
                 if problem:
                     results.append({"component": root, "tests": paths, "verdict": "inconclusive", "detail": problem})
                     continue
-            base_run = _run(argv, tree / root, env)
-            current_argv, current_env = _command(component, project, project, paths)
-            current_run = _run(current_argv, project / root, current_env)
+            base_run = run(argv, tree / root, env)
+            current_argv, current_env = command(component, project, project, paths)
+            current_run = run(current_argv, project / root, current_env)
             results.append(_verdict(root, paths, base_run, current_run, argv, component.ecosystem))
     finally:
         if not keep:
@@ -215,7 +215,7 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
         diagnostics.append(Diagnostic(tool="prove", severity=severity, path=",".join(item["tests"]),
                                       message=f"{item['verdict']}: {item['detail']}"))
     verdicts = {item["verdict"] for item in results}
-    if verdicts & {"current-fails", "not-detected"}:
+    if verdicts & {"current-fails", "not-detected", "regression"}:
         status = Status.FAILED
     elif "inconclusive" in verdicts:
         status = Status.INCONCLUSIVE
@@ -238,13 +238,16 @@ def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv:
                             "current_exit": current_run.code, "base_failed": base_run.failed[:20]}
     if base_run.code is None or current_run.code is None:
         item.update(verdict="inconclusive", detail=f"test runner not available ({argv[0]})")
+    elif current_run.code != 0 and base_run.code == 0:
+        item.update(verdict="regression", current_failed=current_run.failed[:20],
+                    detail="the tests pass on the base and fail now: if they state what you want, this change breaks it")
     elif current_run.code != 0:
         item.update(verdict="current-fails", detail="the tests do not pass on the current tree",
                     current_failed=current_run.failed[:20])
     elif base_run.code == 0:
         item.update(verdict="not-detected",
                     detail="the tests also pass on the base revision, so they do not detect the change")
-    elif _interface_only(base_run, ecosystem):
+    elif interface_only(base_run, ecosystem):
         item.update(verdict="inconclusive",
                     detail="on the base the tests did not run to an assertion (collection, setup, build or missing "
                            "interface error); this shows they need the new code, not that they detect a defect")
@@ -259,7 +262,7 @@ def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv:
     return item
 
 
-def _interface_only(run: Run, ecosystem: str = "python") -> bool:
+def interface_only(run: Run, ecosystem: str = "python") -> bool:
     """True when the base run failed before any behaviour was checked: such a failure is not detection."""
     output = run.output
     if ecosystem == "python":

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -203,6 +204,8 @@ def execute_spec(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> 
         return contracts.openapi_drift_result(spec, project, timeout=timeout)
     if spec.internal == "schemathesis":
         return _schemathesis(spec, timeout)
+    if spec.internal == "schemathesis-rejects":
+        return _schemathesis_rejects(spec, project, plan, timeout)
     return _run_spec(spec, timeout)
 
 
@@ -243,6 +246,9 @@ if {selection!r} == "default":
     from schemathesis.checks import not_a_server_error
     from schemathesis.specs.openapi.checks import content_type_conformance, response_schema_conformance
     CHECKS = [not_a_server_error, response_schema_conformance, content_type_conformance]
+elif {selection!r} == "rejects":
+    from schemathesis.specs.openapi.checks import negative_data_rejection
+    CHECKS = [negative_data_rejection]
 
 
 @schema.parametrize()
@@ -274,6 +280,58 @@ def _schemathesis(spec: CheckSpec, timeout: float) -> CheckResult:
                        f"derandomized; checks: {checks}); stateless, so responses behind state (existing records) "
                        "are rarely reached")
         return result
+
+
+def _schemathesis_rejects(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
+    """Input that the contract forbids, that the base rejected and that is accepted now.
+
+    Many correct apps accept some input their schema forbids (coercion, for example), so an operation that already
+    did so on the base is named in the note and not reported as a failure.
+    """
+    from hipson.checks import regression
+
+    started = time.monotonic()
+    result = _schemathesis(replace(spec, scope=[*spec.scope[:2], "rejects"], env=dict(spec.env)), timeout)
+    result.note = "input that violates the contract must still be rejected wherever the base rejected it"
+    if result.status is not Status.FAILED:
+        return result
+
+    def operation(item: Diagnostic) -> str:
+        return item.message.split(": ", 1)[0]
+
+    base = gitutil.resolve_ref(project, plan.base)
+    scratch = Path(tempfile.mkdtemp(prefix="hipson-rejects-")).resolve()
+    try:
+        tree = scratch / "base"
+        tree.mkdir()
+        if base is None:
+            raise RuntimeError("no base revision")
+        regression.extract_base(project, base, tree)
+        regression.link_environments(project, tree, {spec.component})
+
+        def moved(value: str) -> str:
+            return str(tree) + value[len(str(project)):] if value.startswith(str(project)) else value
+
+        before = _schemathesis(replace(spec, cwd=moved(spec.cwd), env=dict(spec.env),
+                                       scope=[spec.scope[0], moved(spec.scope[1]), "rejects"]),
+                               max(1.0, timeout - (time.monotonic() - started)))
+    except (OSError, RuntimeError) as exc:
+        return replace(result, status=Status.INCONCLUSIVE, summary=f"could not compare with the base: {exc}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if before.status not in (Status.PASSED, Status.FAILED) or not result.diagnostics:
+        return replace(result, status=Status.INCONCLUSIVE,
+                       summary=f"invalid input is accepted now, but the base could not be compared: {before.summary}")
+    known = {operation(item) for item in before.diagnostics}
+    fresh = [item for item in result.diagnostics if operation(item) not in known]
+    old = sorted({operation(item) for item in result.diagnostics} & known)
+    if old:
+        result.note += f"; already accepted on the base: {', '.join(old[:5])}"
+    if not fresh:
+        return replace(result, status=Status.PASSED, summary="no operation accepts more invalid input than on the base",
+                       diagnostics=[], tail="", exit_code=0)
+    return replace(result, diagnostics=fresh, tail="",
+                   summary=f"{len(fresh)} operation(s) accept input that the contract forbids and the base rejected")
 
 
 # ---------------------------------------------------------------------------- orchestration
