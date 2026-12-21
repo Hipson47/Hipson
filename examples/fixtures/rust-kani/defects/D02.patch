@@ -1,0 +1,12 @@
+# off-by-one error in the wrapped ring write index
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -22,7 +22,7 @@
+             }
+ 
+             let tail = self.head + self.len;
+-            let tail = if tail < N { tail } else { tail - N };
++            let tail = if tail < N { tail } else { tail - N + 1 };
+             self.slots[tail] = value;
+             self.len += 1;
+             Ok(())

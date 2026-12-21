@@ -249,3 +249,12 @@ modes = ["standard", "deep"]
 argv = ["{python}", "scripts/run_tests.py"]
 parser = "generic"
 timeout = 1200
+
+[[tool.hipson.checks.check]]
+# The security lint CI runs on every push (.github/workflows/ci.yml), so a local check matches CI.
+id = "bandit"
+argv = ["{python}", "-m", "bandit", "-q", "-r", "src", "-c", "pyproject.toml"]
+kind = "lint"
+tier = 1
+modes = ["standard", "deep"]
+timeout = 300

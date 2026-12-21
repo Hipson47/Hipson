@@ -549,5 +549,8 @@ def as_result(report: IntegrityReport) -> CheckResult:
             fix=("restore the removed checks, or if the change is intended add `hipson: allow <rule> -- <reason>` "
                  "on an added line of that file (or `<rule> <glob> -- <reason>` in .hipson/allow); the reason is "
                  "shown to reviewers"))
+    if not report.files and not report.findings:  # nothing changed: nothing was screened, so nothing passed
+        return CheckResult(id="integrity.guard", kind="integrity", status=Status.NOT_APPLICABLE,
+                           summary="no changed files against the base revision")
     return CheckResult(id="integrity.guard", kind="integrity", status=Status.PASSED, diagnostics=diagnostics,
                        summary=f"no unacknowledged weakening in {report.files} changed file(s){tail}")

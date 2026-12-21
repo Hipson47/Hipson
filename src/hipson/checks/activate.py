@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shlex
 import shutil
 import sys
@@ -87,6 +86,8 @@ def _is_ours(hook: Any) -> bool:
         args = shlex.split(command)
     except ValueError:
         return False
+    if any(token in ("&&", "||", ";", "|", "&", ">", ">>", "<") or token.endswith(";") for token in args):
+        return False  # a compound command is the user's, even if it calls Hipson
     return args[1:4] == ["-m", "hipson", "hook"] or (
         args[1:2] == ["hook"] and Path(args[0]).name in ("hipson", "hipson.exe")
     )
@@ -107,28 +108,32 @@ class _Session:
 
     @property
     def backup_dir(self) -> Path:
-        if self._backup_dir is None:
-            root = gitutil.state_dir(self.project) / "backups"
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            for attempt in count():
-                directory = root / (stamp if attempt == 0 else f"{stamp}-{attempt:08d}")
-                try:
-                    directory.mkdir(parents=True)
-                except FileExistsError:
-                    continue
-                self._backup_dir = directory
-                break
-        assert self._backup_dir is not None
-        return self._backup_dir
+        if self._backup_dir is not None:
+            return self._backup_dir
+        root = gitutil.state_dir(self.project) / "backups"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for attempt in count():  # a unique directory even for two runs in the same second
+            directory = root / (stamp if attempt == 0 else f"{stamp}-{attempt:08d}")
+            try:
+                directory.mkdir(parents=True)
+            except FileExistsError:
+                continue
+            self._backup_dir = directory
+            return directory
+        raise RuntimeError("unreachable: count() is infinite")
 
     def write(self, relative: str, text: str, action: str) -> None:
         path = self.project / relative
         existed = path.exists()
-        before = path.read_text(encoding="utf-8") if existed else None
+        raw = path.read_bytes() if existed else b""
+        before = raw.decode("utf-8").replace("\r\n", "\n") if existed else None
         if before == text:
             return
-        content = text.replace("\n", os.linesep).encode("utf-8")
+        newline = "\r\n" if b"\r\n" in raw else "\n"  # keep an existing file's line endings
+        content = text.replace("\n", newline).encode("utf-8")
         entry: dict[str, Any] = {"path": relative, "action": action, "existed": existed, "sha256": _digest(content)}
+        if existed:
+            entry["previous_sha256"] = _digest(raw)
         if not self.dry_run:
             if existed:
                 backup = self.backup_dir / relative
@@ -341,10 +346,14 @@ def _created_files(project: Path) -> dict[str, str]:
             continue
         for change in data.get("changes", []):
             if data.get("kind") == "enable":
+                path = change.get("path")
                 if change.get("existed") is False and change.get("sha256"):
-                    created[change["path"]] = change["sha256"]
+                    created[path] = change["sha256"]
+                elif (change.get("sha256") and path in created
+                      and change.get("previous_sha256") == created[path]):  # a later enable rewrote our own file
+                    created[path] = change["sha256"]
                 else:
-                    created.pop(change["path"], None)
+                    created.pop(path, None)
             elif data.get("kind") == "disable" and change.get("action") == "delete skill":
                 created.pop(change["path"], None)
     return created

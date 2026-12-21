@@ -11,9 +11,27 @@
 ![Bounded mutation score: 68.66%](https://img.shields.io/badge/bounded%20mutation-68.66%25-yellow)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Hipson47/Hipson/blob/main/LICENSE)
 
-[Why](#why-it-exists) · [Built with itself](#built-with-itself) · [How it works](#how-it-works) · [Quick start](#quick-start) · [MCP](#use-it-from-a-lead-agent-mcp) · [Docs](https://github.com/Hipson47/Hipson/blob/main/docs/README.md)
+[Verify a change](#verify-an-agents-change) · [Why](#why-it-exists) · [Built with itself](#built-with-itself) · [How it works](#how-it-works) · [Quick start](#quick-start) · [MCP](#use-it-from-a-lead-agent-mcp) · [Docs](https://github.com/Hipson47/Hipson/blob/main/docs/README.md)
 
 </div>
+
+## Verify an agent's change
+
+`hipson check` runs the checks your project already has, and only the ones the change touches. It covers tests, property-based tests,
+types, lint, API contracts, Quint models and Kani proofs. Every result is one of six honest statuses: a missing tool,
+a crash or a run that tested nothing is never a pass. `hipson guard` flags weakened tests, assertions and checker
+configuration in the diff. `hipson prove` shows that a new test fails on the base revision and passes now.
+`hipson enable` adds project-local, reversible Stop/SessionStart hooks for Claude Code and Codex, so the agent
+cannot call the work done while a check fails. Hipson makes no model calls and runs no daemon. The ledger and
+orchestration below stay optional.
+
+```bash
+hipson check --plan          # what would run for this change
+hipson check                 # fast | standard (default) | deep
+hipson enable --client claude --client codex   # hooks + skill; `hipson disable` undoes it
+```
+
+Details, guarantees, measured overhead and limits: [docs/VERIFICATION_ENV.md](https://github.com/Hipson47/Hipson/blob/main/docs/VERIFICATION_ENV.md).
 
 ## Lead quick reference
 

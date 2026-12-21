@@ -459,6 +459,36 @@ def test_prove_shows_a_regression_test_detects_the_fixed_bug(tmp_path):
         assert report["status"] == "inconclusive" and report["results"][0]["verdict"] == "inconclusive"
 
 
+def test_an_unchanged_tree_is_not_reported_as_verified(tmp_path):
+    from hipson.checks.cli import build_check_plan
+
+    project = _python_project(tmp_path)
+    assert integrity.as_result(integrity.analyze(project, "HEAD")).status is Status.NOT_APPLICABLE
+    plan, _ = build_check_plan(project, "standard", "HEAD")
+    assert [check.id for check in plan.checks] == ["integrity.guard"]
+    assert any("no changed files" in note and "--all" in note for note in plan.notes)
+    report = runner.run_plan(plan, project)
+    assert report["status"] == "not_applicable", report["status"]
+
+def test_prove_works_when_the_temp_dir_is_reached_through_a_symlink(tmp_path):
+    import tempfile
+
+    project = _layered_project(tmp_path)
+    (project / "demo" / "core.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (project / "tests" / "test_core.py").write_text(
+        "from demo.core import add\n\n\ndef test_add_regression():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+    real = tmp_path / "real-tmp"
+    real.mkdir()
+    link = tmp_path / "linked-tmp"
+    try:  # like macOS, where the temp dir /var/folders/... is really /private/var/folders/...
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:  # no symlink privilege (Windows without developer mode): the plain directory still runs prove
+        link = real
+    with patch.object(toolchain, "python_for", return_value=[sys.executable]), \
+            patch.object(tempfile, "tempdir", str(link)):
+        report = regression.prove(project, "HEAD")
+    assert report["status"] == "passed" and report["results"][0]["verdict"] == "detects", report
+
 def test_prove_accepts_pytest_node_ids_and_reports_missing_files(tmp_path):
     project = _layered_project(tmp_path)
     (project / "demo" / "core.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
@@ -470,6 +500,10 @@ def test_prove_accepts_pytest_node_ids_and_reports_missing_files(tmp_path):
         assert report["status"] == "passed" and report["results"][0]["verdict"] == "detects", report
         report = regression.prove(project, "HEAD", ["tests/test_core.py::test_add_zero"])
         assert report["status"] == "failed" and report["results"][0]["verdict"] == "not-detected", report
+        report = regression.prove(project, "HEAD", ["tests/test_core.py"])  # one detects, one passes on the base too
+        item = report["results"][0]
+        assert item["verdict"] == "detects" and item["base_passed"] == ["tests/test_core.py::test_add_zero"], item
+        assert "1 other test(s) also pass on the base" in item["detail"]
         report = regression.prove(project, "HEAD", ["tests/test_missing.py::test_x"])
         assert report["status"] == "inconclusive" and "no such test file" in report["summary"], report
 
@@ -728,6 +762,32 @@ def test_integrity_config_changes_are_compared_by_value(tmp_path):
                                                                        "weakened: removed: fail_under = 80"] or \
         [item.rule for item in _integrity(project).blocking] == ["config-weakened"]
 
+
+def test_custom_checks_expand_the_project_python(tmp_path):
+    from hipson.checks.cli import build_check_plan
+
+    project = _python_project(tmp_path)
+    (project / ".hipson").mkdir()
+    (project / ".hipson" / "checks.toml").write_text(
+        '[[check]]\nid = "lint"\nargv = ["{python}", "-c", "print(1)"]\nmodes = ["standard"]\n', encoding="utf-8")
+    _commit(project, "custom check")
+    with patch.object(toolchain, "python_for", return_value=[sys.executable]):
+        plan, _ = build_check_plan(project, "standard", "HEAD")
+    custom = next(check for check in plan.checks if check.id == "custom.lint")
+    assert custom.argv == [sys.executable, "-c", "print(1)"] and not custom.unavailable, custom
+
+def test_kani_proofs_never_run_in_fast_mode(tmp_path):
+    from hipson.checks.cli import build_check_plan
+
+    lib = "pub fn add(a: u8, b: u8) -> u8 { a.wrapping_add(b) }\n\n#[cfg(kani)]\n#[kani::proof]\nfn commutes() {\n" \
+          "    let (a, b): (u8, u8) = (kani::any(), kani::any());\n    assert!(add(a, b) == add(b, a));\n}\n"
+    project = _repo(tmp_path, {"Cargo.toml": "[package]\nname = \"k\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                               "src/lib.rs": lib})
+    (project / "src" / "lib.rs").write_text(lib + "\n// touched\n", encoding="utf-8")
+    ids = {mode: [check.id for check in build_check_plan(project, mode, "HEAD")[0].checks]
+           for mode in ("fast", "standard", "deep")}
+    assert "rust.kani" not in ids["fast"] and "rust.test" in ids["fast"], ids
+    assert "rust.kani" in ids["standard"] and "rust.kani" in ids["deep"], ids
 
 def test_integrity_checks_inline_rust_tests_and_counts_test_attributes(tmp_path):
     lib = ("pub fn add(a: u32, b: u32) -> u32 { a + b }\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n"

@@ -129,6 +129,9 @@ def build_plan(profile: Profile, *, mode: str = "fast", base: str = "HEAD", chan
     plan.checks.sort(key=lambda check: (check.tier, check.id))
     if not plan.checks:
         plan.notes.append("no applicable checks: the change touches no component with configured verification")
+    elif not changed and not whole:
+        plan.notes.append(f"no changed files against {base}: only the integrity guard applies; use --all or "
+                          "--mode deep to run every component's checks")
     return plan
 
 
@@ -384,7 +387,8 @@ def _rust_checks(project: Path, component: Component, owned: list[str], mode: st
                                       reason="Rust tests (cargo test)")))
     harness_files = component.tools.get("kani_harness_files") or []
     touched_harness = any(path in harness_files for path in owned_rs)
-    if harness_files and (mode == "deep" or touched_harness):
+    # proofs take minutes: never in fast mode (the Stop hook), in standard when a harness file changed, always in deep
+    if harness_files and (mode == "deep" or (mode == "standard" and touched_harness)):
         kani = toolchain.find_executable("cargo-kani", base)
         spec = CheckSpec(id="rust.kani", kind="bounded-proof", tier=3, component=component.root, cwd=cwd,
                          argv=[cargo or "cargo", "kani"], parser="kani", timeout=3600,
@@ -465,6 +469,9 @@ def _custom_checks(config: dict[str, Any], mode: str, project: Path) -> list[Che
             continue
         cwd = project / str(item.get("cwd", "."))
         argv = _argv(item.get("argv"))
+        if "{python}" in argv:  # the project's interpreter, as in overrides
+            python = toolchain.python_for(cwd, project) or ["python3"]
+            argv = [part for arg in argv for part in (python if arg == "{python}" else [arg])]
         spec = CheckSpec(id=f"custom.{item['id']}", kind=str(item.get("kind", "tests")), tier=int(item.get("tier", 2)),
                          component=str(item.get("cwd", ".")), cwd=str(cwd), argv=argv,
                          parser=str(item.get("parser", "generic")), timeout=int(item.get("timeout", 900)),

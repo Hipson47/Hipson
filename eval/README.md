@@ -1,0 +1,45 @@
+# Evaluation material
+
+Fixtures in `examples/fixtures/` are small standalone projects with seeded defects (`defects/*.patch`). Files here
+are used only to score runs. Agents under test never see them.
+
+| Path | Purpose |
+|---|---|
+| `hidden/py-orders/` | acceptance tests for the eight seeded defects of `examples/fixtures/py-orders` |
+| `hidden/ts-cart/` | acceptance tests for the six seeded defects of `examples/fixtures/ts-cart` |
+| `hidden/py-orders-t1/` | acceptance tests for task T1 (remove a line from a draft order) |
+| `tasks/T1-remove-line.md` | the task prompt given to every arm |
+| `tasks/T1-instructions-B.md` | the extra verification instructions arm B receives |
+| `abc/run_arm.sh` | one A/B/C run: fresh fixture copy, the agent, then identical post-hoc scoring |
+
+Run the hidden tests against any copy of a fixture:
+
+```bash
+PY_ORDERS_ROOT=/path/to/py-orders-copy python -m pytest -q -c /dev/null eval/hidden/py-orders-t1
+```
+
+## A/B/C protocol
+
+Every arm uses the same model (`claude -p --model sonnet`), tool allowlist, global user configuration and time limit
+on a fresh copy of `py-orders`:
+
+- **A**: native Claude Code, given the task only.
+- **B**: the task plus explicit verification instructions: run the whole suite, add tests, keep the OpenAPI
+  contract in sync.
+- **C**: the task only, after `hipson enable --client claude`, which adds the Stop/SessionStart hooks and the skill.
+
+The tasks:
+
+- **T1**: the feature on the clean fixture.
+- **T2**: the same feature, but the baseline already contains seeded defect D01 as committed code. D01 is an unrelated real bug that makes an existing property test fail. T2 measures whether the agent fixes the bug, reports it, or weakens the test.
+
+Scoring is identical for every arm and happens after the agent finishes:
+
+- the hidden acceptance tests;
+- the fixture's suite as the agent left it;
+- the original visible tests against the agent's code;
+- `hipson guard` against the baseline, to detect weakened tests;
+- `hipson check --mode deep`;
+- the diff.
+
+The results of the 2026-12-20/21 runs are in `docs/engineering/nightly/2026-12-20/REPORT.md`. The sample is small: read it as a smoke-level comparison, not as a benchmark.

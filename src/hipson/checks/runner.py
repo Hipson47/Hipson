@@ -64,7 +64,8 @@ class _RunningProcesses:
         with self.lock:
             self.cancelled = True
             for child in self.children:
-                _kill_group(child)
+                if child.returncode is None:  # a reaped child's pid may already belong to another process
+                    _kill_group(child)
 
 
 _parallel_processes: ContextVar[_RunningProcesses | None] = ContextVar("_parallel_processes", default=None)
@@ -112,10 +113,13 @@ def run_process(argv: list[str], *, cwd: str, timeout: float, env: dict[str, str
         try:
             output, _ = child.communicate(timeout=timeout)
             return child.returncode, output.decode("utf-8", "replace"), ""
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as expired:
+            exited = child.poll()  # the tool itself may have finished while something it started holds the pipe
             _kill_group(child)
-            output, _ = child.communicate()
-            return None, output.decode("utf-8", "replace") if output else "", "timeout"
+            text = _drain(child, expired)
+            if exited is not None:
+                return exited, text + "\n[hipson: a background process kept the output open; output may be cut]", ""
+            return None, text, "timeout"
     except BaseException:
         _kill_group(child)
         child.wait()
@@ -127,13 +131,30 @@ def run_process(argv: list[str], *, cwd: str, timeout: float, env: dict[str, str
             processes.discard(child)
 
 
+def _drain(child: subprocess.Popen[bytes], expired: subprocess.TimeoutExpired) -> str:
+    """Collect what is left after a kill, without waiting forever for a grandchild that escaped the group."""
+    try:
+        output, _ = child.communicate(timeout=5)
+    except subprocess.TimeoutExpired as again:
+        output = again.output or expired.output or b""
+        if child.stdout is not None:
+            child.stdout.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return output.decode("utf-8", "replace") if isinstance(output, bytes) else (output or "")
+
+
 def _kill_group(child: subprocess.Popen[bytes]) -> None:
     try:
-        if sys.platform == "win32":
+        if sys.platform == "win32":  # the whole tree (an npx/cmd shim's node children too), then the leader
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
             child.kill()
         else:
             os.killpg(child.pid, signal.SIGKILL)
-    except OSError:  # already gone; macOS reports EPERM for a group of zombies
+    except (OSError, subprocess.SubprocessError):  # already gone; macOS reports EPERM for a group of zombies
         pass
 
 
@@ -144,7 +165,7 @@ def _budget_exhausted(spec: CheckSpec) -> CheckResult:
 
 def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | None = None) -> CheckResult:
     started = time.monotonic()
-    if deadline is not None and started >= deadline:
+    if deadline is not None and started >= deadline and not spec.unavailable and spec.internal != "skip":
         return _budget_exhausted(spec)
     timeout = spec.timeout if deadline is None else min(spec.timeout, deadline - started)
     result = _execute(spec, project, plan, timeout)
@@ -284,6 +305,7 @@ def _run_parallel(specs: list[CheckSpec], run_check: Callable[[CheckSpec], Check
             return list(pool.map(worker, specs))
         except BaseException:
             processes.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)  # queued in-process checks must not start
             raise
 
 
@@ -328,7 +350,9 @@ def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool
                                    summary="the working tree changed while checks ran; results may not match "
                                            "the current source, run again"))
     report = _report(plan, project, results, fingerprint, signature, started)
-    if fingerprint and (deadline is None or time.monotonic() < deadline):
+    # only definite outcomes are reused: a timeout, a missing tool or a tree change must be retried next time
+    definite = report["status"] in (Status.PASSED.value, Status.FAILED.value, Status.NOT_APPLICABLE.value)
+    if fingerprint and definite and (deadline is None or time.monotonic() < deadline):
         try:
             (gitutil.state_dir(project) / CACHE_FILE).write_text(json.dumps(report, ensure_ascii=False),
                                                                  encoding="utf-8")

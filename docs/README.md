@@ -16,6 +16,11 @@ before running examples.
 - [Skill library](skill-library.md) — local skill sources, task-fit curation, and provenance; for agents and skill maintainers.
 - [Computer vision roadmap](computer-vision/hipson-cv-roadmap.md) — CV skill contracts and proposed demo phases; for contributors planning CV work.
 
+## Verification
+
+- [Verification environment](VERIFICATION_ENV.md) — `hipson check`, `guard`, `prove`, `code`, `enable`: adaptive checks, honest statuses, integrity and regression proof, agent hooks; for anyone verifying agent-written changes.
+- [ADR 0001: verification first](adr/0001-verification-first.md) — why verification became the default path and orchestration optional.
+
 ## Agent integration
 
 - [Install for agents](INSTALL_FOR_AGENTS.md) — managed instructions, worker mode, policy, and MCP setup; for Codex, Cursor, Claude Code, and MCP users.

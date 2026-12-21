@@ -29,6 +29,7 @@ from hipson.checks.profile import Component, detect, is_test_path
 
 TIMEOUT = 900
 _FAILED_NODE = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
+_PASSED_NODE = re.compile(r"^PASSED (\S+)", re.MULTILINE)
 _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) \S+.*$", re.MULTILINE)
 # A failure that only says "this name/module does not exist yet" shows the test needs new code, not that it
 # detects a defect in existing behaviour.
@@ -48,6 +49,7 @@ class Run:
     code: int | None
     output: str
     failed: list[str] = field(default_factory=list)
+    passed: list[str] = field(default_factory=list)
 
 
 def _extract_base(project: Path, base: str, destination: Path) -> None:
@@ -81,7 +83,7 @@ def _command(component: Component, project: Path, tree: Path, tests: list[str]) 
         python = toolchain.python_for(project / component.root, project) or ["python3"]
         paths = [str(base / "src"), str(base)] if (base / "src").is_dir() else [str(base)]
         env["PYTHONPATH"] = os.pathsep.join(paths)
-        return [*python, "-m", "pytest", "-q", "--tb=line", "-rfE", "--color=no", "-p", "no:cacheprovider",
+        return [*python, "-m", "pytest", "-q", "--tb=line", "-rfEp", "--color=no", "-p", "no:cacheprovider",
                 *relative], env
     if component.ecosystem == "node":
         deps = set(component.tools.get("deps", []))
@@ -106,7 +108,8 @@ def _run(argv: list[str], cwd: Path, env: dict[str, str]) -> Run:
     code, output, error = run_process(argv, cwd=str(cwd), timeout=TIMEOUT, env=full_env)
     if error == "missing":
         return Run(code=None, output=output)
-    return Run(code=code, output=output, failed=sorted(set(_FAILED_NODE.findall(output))))
+    return Run(code=code, output=output, failed=sorted(set(_FAILED_NODE.findall(output))),
+               passed=sorted(set(_PASSED_NODE.findall(output))))
 
 
 def _probe_imports(component: Component, project: Path, tree: Path, env: dict[str, str]) -> str:
@@ -121,7 +124,17 @@ def _probe_imports(component: Component, project: Path, tree: Path, env: dict[st
     run = _run([*python, "-c", code, *packages], base, env)
     if run.code != 0:
         return ""
-    outside = [line for line in run.output.splitlines() if line.strip() and not line.startswith(str(tree))]
+    inside = tree.resolve()  # compare real paths: on macOS the temp dir /var/... is /private/var/...
+
+    def is_outside(line: str) -> bool:
+        try:
+            Path(line).resolve().relative_to(inside)
+        except ValueError:
+            return True
+        return False
+
+    imported = [line.strip() for line in run.output.splitlines() if line.strip() and os.path.isabs(line.strip())]
+    outside = [line for line in imported if is_outside(line)]
     return f"base run would import {outside[0]} (outside the base copy)" if outside else ""
 
 
@@ -156,7 +169,7 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
     for test in selected:
         if _test_file(test) not in overlay:
             overlay.append(_test_file(test))
-    scratch = Path(tempfile.mkdtemp(prefix="hipson-prove-"))
+    scratch = Path(tempfile.mkdtemp(prefix="hipson-prove-")).resolve()
     results: list[dict[str, Any]] = []
     diagnostics: list[Diagnostic] = []
     try:
@@ -174,7 +187,10 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
             for root in {"."} | set(groups):
                 source = project / root / name
                 if source.is_dir() and not (tree / root / name).exists():
-                    (tree / root / name).symlink_to(source, target_is_directory=True)
+                    try:
+                        (tree / root / name).symlink_to(source, target_is_directory=True)
+                    except OSError:  # no symlink privilege (Windows): tools are still found via python_for/PATH
+                        pass
         for root, paths in groups.items():
             component = components[root]
             argv, env = _command(component, project, tree, paths)
@@ -230,7 +246,12 @@ def _verdict(root: str, paths: list[str], base_run: Run, current_run: Run, argv:
                            "interface error); this shows they need the new code, not that they detect a defect")
     else:
         failing = ", ".join(base_run.failed[:5]) or "the selected tests"
-        item.update(verdict="detects", detail=f"fails on the base ({failing}) and passes now")
+        detail = f"fails on the base ({failing}) and passes now"
+        if base_run.passed:  # per test: these ran on the base and passed, so they do not detect the change
+            item["base_passed"] = base_run.passed[:20]
+            detail += (f"; {len(base_run.passed)} other test(s) also pass on the base and detect nothing: "
+                       + ", ".join(base_run.passed[:5]))
+        item.update(verdict="detects", detail=detail)
     return item
 
 
