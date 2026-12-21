@@ -1,0 +1,122 @@
+"""The CLI, the dev MCP tools and the stop hook describe the same tree in the same way."""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from hipson.checks import cli, mcp_dev
+from tests.test_checks_baseline import (  # noqa: F401 - fixture used by name
+    FILES,
+    STOCK,
+    _edit,
+    _hook,
+    _project_python,
+    _shop,
+)
+
+pytestmark = pytest.mark.usefixtures("_project_python")
+FIXED = STOCK.replace("- qty - 1", "- qty")
+RUFF_MISSING = FILES["pyproject.toml"].replace('"pytest",', '"pytest", "mypy",') + "[tool.mypy]\nstrict = true\n"
+CASES = {
+    "passed": ({"shop/stock.py": FIXED}, "code.upper()", "code.strip().upper()"),
+    "old failure": ({}, "code.upper()", "code.strip().upper()"),
+    "new failure": ({"shop/stock.py": FIXED}, "code.upper()", "code.lower()"),
+    "mixed": ({}, "code.upper()", "code.lower()"),
+    "nothing collected": ({"shop/stock.py": FIXED, "tests/test_stock.py": "from shop import stock\n",
+                           "tests/test_pricing.py": "from shop import stock\n"}, "code.upper()", "code.strip().upper()"),
+}
+
+
+def _cli(project, capsys, *flags):
+    parser = cli.argparse.ArgumentParser()
+    cli.register(parser.add_subparsers(dest="command", required=True))
+    args = parser.parse_args(["check", "--project", str(project), "--mode", "fast", *flags])
+    code = args.func(args)
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_the_three_interfaces_agree(tmp_path, capsys, case):
+    files, old, new = CASES[case]
+    project = _shop(tmp_path, **files)
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", old, new)
+    code, text = _cli(project, capsys, "--baseline", "--json")
+    report = json.loads(text)
+    counts = report.get("baseline", {}).get("counts", {})
+    status = report["status"]
+    assert status == {"passed": "passed", "nothing collected": "inconclusive"}.get(case, "failed")
+    assert code == {"passed": 0, "failed": 1}.get(status, 3)
+
+    answer = mcp_dev.call("check.run", {"mode": "fast", "baseline": True}, project)["content"][0]["text"]
+    assert answer.startswith(f"status: {status} ")
+    if counts:
+        assert json.loads(re.search(r"^compared with \w+: \w+ (\{.*\})$", answer, re.MULTILINE).group(1)) == counts
+
+    spoken = _hook(project, "stop")
+    said = spoken.get("reason") or spoken["systemMessage"]
+    assert (spoken.get("decision") == "block") == bool(counts.get("new") or counts.get("changed") or counts.get("uncertain"))
+    assert {"passed": "passed", "inconclusive": "inconclusive"}.get(status, "FAIL" if "decision" not in spoken else "failure") in said
+    if status == "failed":
+        assert "--baseline --base " in said  # the next command reproduces exactly this comparison
+        assert report["baseline"]["base"][:12] in said
+
+
+def test_a_missing_tool_is_never_reported_as_passed_by_any_interface(tmp_path, capsys, monkeypatch):
+    from hipson.checks import toolchain
+
+    real = toolchain.python_modules
+    monkeypatch.setattr(toolchain, "python_modules", lambda python, modules, cwd: {
+        **real(python, modules, cwd), "mypy": False} if "mypy" in modules else real(python, modules, cwd))
+    monkeypatch.setattr(toolchain, "find_executable", lambda *args, **kwargs: None)
+    project = _shop(tmp_path, **{"pyproject.toml": RUFF_MISSING, "shop/stock.py": FIXED})
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", "code.upper()", "code.strip().upper()")
+    code, text = _cli(project, capsys)
+    assert code == 3 and "mypy" in text
+    assert mcp_dev.call("check.run", {"mode": "fast"}, project)["content"][0]["text"].startswith("status: inconclusive")
+    assert "inconclusive" in _hook(project, "stop")["systemMessage"]
+
+
+SLOW = "import time\nfrom shop.stock import label\n\n\ndef test_slow():\n    time.sleep(60)\n    assert label('a')\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("command", [["prove", "--gaps"], ["check", "--baseline"]])
+def test_an_interrupted_run_stops_its_tests_and_cleans_up(tmp_path, command):
+    project = _shop(tmp_path, **{"tests/test_slow.py": SLOW, "shop/stock.py": FIXED})
+    _edit(project, "shop/stock.py", "code.upper()", "code.strip().upper()")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+    marker = f"hipson-test-{os.getpid()}-{tmp_path.name}"
+    child = subprocess.Popen([sys.executable, "-m", "hipson", *command], cwd=project, stdout=subprocess.DEVNULL,
+                             env={**os.environ, "TMPDIR": str(scratch), "PATH": path, "HIPSON_TEST_MARKER": marker})
+
+    def running():
+        found = []
+        for entry in os.listdir("/proc") if os.path.isdir("/proc") else []:
+            try:
+                with open(f"/proc/{entry}/environ", "rb") as handle:
+                    if entry.isdigit() and marker.encode() in handle.read() and int(entry) != child.pid:
+                        found.append(entry)
+            except (OSError, ValueError):
+                continue
+        return found
+
+    deadline = time.monotonic() + 30
+    while not running() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    time.sleep(1.5)
+    child.send_signal(signal.SIGINT)
+    child.wait(timeout=20)
+    deadline = time.monotonic() + 5
+    while running() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert running() == [] and [item.name for item in scratch.iterdir() if item.name.startswith("hipson-")] == []
