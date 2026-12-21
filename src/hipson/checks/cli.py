@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from hipson.checks import codeintel, gitutil, integrity, planner, regression, runner
+from hipson.checks import baseline, codeintel, gitutil, integrity, planner, regression, runner
 from hipson.checks import profile as profiles
 from hipson.checks.model import Status
 
@@ -71,10 +71,20 @@ def command_check(args: argparse.Namespace) -> int:
             + [f"note: {note}" for note in plan.notes])
         _emit(plan.to_dict(), args.json, text)
         return 0
-    report = runner.run_plan(plan, project, keep_going=args.keep_going, reuse=args.reuse)
+    report = runner.run_plan(plan, project, keep_going=args.keep_going or args.baseline, reuse=args.reuse)
+    failed = report["status"] == Status.FAILED.value
+    if args.baseline and failed:
+        report["baseline"] = baseline.compare(report, plan, project)
     header = (f"hipson check ({report['mode']}): {report['status'].upper()} — "
               + ", ".join(f"{count} {name}" for name, count in report["counts"].items())
               + f" in {report['duration_ms'] / 1000:.1f}s" + (" (cached)" if report["cached"] else ""))
+    if "baseline" in report:
+        compared = report["baseline"]
+        header += f"\ncompared with {compared['base'][:12]}: {compared['verdict'].upper()} — " + ", ".join(
+            f"{count} {name}" for name, count in compared["counts"].items())
+        header += "\n" + baseline.render(compared) + "\n"
+    elif failed and plan.changed:
+        report["notes"].append("failures may be older than your change: add --baseline to compare with the base revision")
     text = "\n".join([header, report["feedback"]] + [f"note: {note}" for note in report["notes"]])
     _emit(report, args.json, text)
     return EXIT.get(report["status"], 3)
@@ -144,7 +154,7 @@ def command_hook(args: argparse.Namespace) -> int:
     from hipson.checks import hooks
 
     return hooks.run(args.hook_event, client=args.client, budget=args.budget, mode=args.mode,
-                     stdin=sys.stdin, stdout=sys.stdout)
+                     stdin=sys.stdin, stdout=sys.stdout, policy=args.policy)
 
 
 def command_enable(args: argparse.Namespace) -> int:
@@ -152,7 +162,8 @@ def command_enable(args: argparse.Namespace) -> int:
 
     project = project_root(args.project)
     result = activate.enable(project, clients=args.client or ["claude"], shared=args.shared, mcp=args.mcp,
-                             agents_md=args.agents_md, dry_run=args.dry_run)
+                             agents_md=args.agents_md, dry_run=args.dry_run,
+                             stop_policy=args.stop_policy)
     _emit(result, args.json, activate.render(result))
     return 0 if not result.get("errors") else 1
 
@@ -185,6 +196,8 @@ def register(subparsers: Any) -> None:
     check.add_argument("--only", action="append", help="Run only this check id (repeatable)")
     check.add_argument("--all", action="store_true", help="Include every component, not only touched ones")
     check.add_argument("--keep-going", action="store_true", help="Run later tiers even after a failure")
+    check.add_argument("--baseline", action="store_true",
+                       help="Replay failures on the base revision and split them into new, changed, inherited, uncertain")
     check.add_argument("--reuse", action="store_true", help="Reuse results for an identical tree and plan")
     check.add_argument("--plan", action="store_true", help="Show the selected checks without running them")
     check.set_defaults(func=command_check)
@@ -230,6 +243,8 @@ def register(subparsers: Any) -> None:
     hook.add_argument("--client", choices=("claude", "codex"), default="claude")
     hook.add_argument("--budget", type=int, default=240, help="Seconds the stop check may take")
     hook.add_argument("--mode", choices=planner.MODES, default="fast")
+    hook.add_argument("--policy", choices=("strict", "baseline"), default="strict",
+                      help="strict: every failure blocks; baseline: failures the session base already had do not")
     hook.set_defaults(func=command_hook)
 
     enable = subparsers.add_parser("enable", help="Activate verification hooks and the skill in this project "
@@ -241,6 +256,9 @@ def register(subparsers: Any) -> None:
                         help="Write the team file (.claude/settings.json) instead of the personal local one")
     enable.add_argument("--mcp", action="store_true", help="Also register the lean MCP server in .mcp.json")
     enable.add_argument("--agents-md", action="store_true", help="Add a short marked section to AGENTS.md")
+    enable.add_argument("--stop-policy", choices=("strict", "baseline"), default="strict",
+                        help="baseline: failures that already existed when the session began are shown once and do "
+                             "not block the stop; new and changed failures still do (default: strict)")
     enable.add_argument("--dry-run", action="store_true", help="Show what would change")
     enable.add_argument("--json", action="store_true")
     enable.set_defaults(func=command_enable)

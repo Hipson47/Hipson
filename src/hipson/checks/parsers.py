@@ -87,7 +87,7 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
         for location in _PY_LOCATION.finditer(output):
             if location.group("path").endswith(path) or path.endswith(location.group("path")):
                 line = int(location.group("line"))
-        diagnostics.append(Diagnostic(tool=tool, path=path, line=line,
+        diagnostics.append(Diagnostic(tool=tool, path=path, line=line, node=node,
                                       message=f"{match.group(1).lower()} {name or node}" + (f": {message}" if message else "")))
     for block in _HYPOTHESIS_EXAMPLE.finditer(output):
         text = re.sub(r"^E\s?", "", block.group("example"), flags=re.MULTILINE)

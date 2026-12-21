@@ -52,7 +52,7 @@ class Run:
     passed: list[str] = field(default_factory=list)
 
 
-def _extract_base(project: Path, base: str, destination: Path) -> None:
+def extract_base(project: Path, base: str, destination: Path) -> None:
     completed = gitutil.run_git(project, "archive", "--format=tar", base, timeout=300)
     if completed.returncode != 0:
         raise RuntimeError(completed.stderr.decode("utf-8", "replace").strip() or "git archive failed")
@@ -112,14 +112,25 @@ def _run(argv: list[str], cwd: Path, env: dict[str, str]) -> Run:
                passed=sorted(set(_PASSED_NODE.findall(output))))
 
 
-def _probe_imports(component: Component, project: Path, tree: Path, env: dict[str, str]) -> str:
+def link_environments(project: Path, tree: Path, components: set[str]) -> None:
+    """Let the base copy use the project's installed dependencies instead of installing its own."""
+    for name in (".venv", "node_modules"):
+        for root in {"."} | components:
+            source = project / root / name
+            if source.is_dir() and not (tree / root / name).exists() and (tree / root).is_dir():
+                try:
+                    (tree / root / name).symlink_to(source, target_is_directory=True)
+                except OSError:  # no symlink privilege (Windows): tools are still found via python_for/PATH
+                    pass
+
+
+def probe_imports(python: list[str], base: Path, tree: Path) -> str:
     """Return a problem description if the base run would import the current tree's packages instead."""
-    base = tree / component.root
     root = base / "src" if (base / "src").is_dir() else base
+    env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": os.pathsep.join([str(root), str(base)])}
     packages = sorted(path.name for path in root.iterdir() if (path / "__init__.py").is_file())[:3]
     if not packages:
         return ""
-    python = toolchain.python_for(project / component.root, project) or ["python3"]
     code = "import importlib, sys\nfor name in sys.argv[1:]:\n    print(importlib.import_module(name).__file__)"
     run = _run([*python, "-c", code, *packages], base, env)
     if run.code != 0:
@@ -176,26 +187,19 @@ def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, 
         tree = scratch / "base"
         tree.mkdir()
         try:
-            _extract_base(project, base, tree)
+            extract_base(project, base, tree)
         except RuntimeError as exc:
             return _report(Status.INCONCLUSIVE, f"cannot materialize the base revision: {exc}", base, selected, [])
         for path in overlay:  # the current tests (and test support files) against the base code
             target = tree / path
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(project / path, target)
-        for name in (".venv", "node_modules"):
-            for root in {"."} | set(groups):
-                source = project / root / name
-                if source.is_dir() and not (tree / root / name).exists():
-                    try:
-                        (tree / root / name).symlink_to(source, target_is_directory=True)
-                    except OSError:  # no symlink privilege (Windows): tools are still found via python_for/PATH
-                        pass
+        link_environments(project, tree, set(groups))
         for root, paths in groups.items():
             component = components[root]
             argv, env = _command(component, project, tree, paths)
             if component.ecosystem == "python":
-                problem = _probe_imports(component, project, tree, env)
+                problem = probe_imports(argv[:argv.index("-m")], tree / root, tree)
                 if problem:
                     results.append({"component": root, "tests": paths, "verdict": "inconclusive", "detail": problem})
                     continue

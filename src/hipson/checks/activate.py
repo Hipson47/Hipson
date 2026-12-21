@@ -68,12 +68,13 @@ Before calling work done run `{cmd} check`; fix failures instead of weakening ch
 """
 
 
-def _hook_entries(client: str, command: list[str]) -> dict[str, list[dict[str, Any]]]:
+def _hook_entries(client: str, command: list[str], stop_policy: str = "strict") -> dict[str, list[dict[str, Any]]]:
     base = shlex.join(command)
+    policy = "" if stop_policy == "strict" else f" --policy {stop_policy}"
     return {
         "SessionStart": [{"hooks": [{"type": "command", "command": f"{base} hook session-start --client {client}",
                                      "timeout": 30}]}],
-        "Stop": [{"hooks": [{"type": "command", "command": f"{base} hook stop --client {client}",
+        "Stop": [{"hooks": [{"type": "command", "command": f"{base} hook stop --client {client}{policy}",
                              "timeout": 300}]}],
     }
 
@@ -227,7 +228,9 @@ def _exclude_locally(session: _Session, relative: str) -> None:
 
 
 def enable(project: Path, *, clients: list[str], shared: bool = False, mcp: bool = False, agents_md: bool = False,
-           dry_run: bool = False) -> dict[str, Any]:
+           dry_run: bool = False, stop_policy: str = "strict") -> dict[str, Any]:
+    if stop_policy not in ("strict", "baseline"):
+        raise ValueError(f"unknown stop policy {stop_policy!r}")
     session = _Session(project, dry_run)
     command = [sys.executable, "-m", "hipson"]
     cmd_text = hipson_command()
@@ -242,7 +245,7 @@ def enable(project: Path, *, clients: list[str], shared: bool = False, mcp: bool
             session.notes.append("Codex runs project hooks only after you review and trust them: open Codex in this "
                                  "project and approve them with /hooks (Hipson does not change trust settings)")
         try:
-            data = _merge_hooks(_load_json(project / relative), _hook_entries(client, command))
+            data = _merge_hooks(_load_json(project / relative), _hook_entries(client, command, stop_policy))
         except (ValueError, OSError) as exc:
             session.errors.append(f"{relative}: {exc}; left unchanged")
             continue

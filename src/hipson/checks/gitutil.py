@@ -46,6 +46,13 @@ def state_dir(project: Path) -> Path:
     return path
 
 
+def write_atomic(path: Path, text: str) -> None:
+    """Replace `path` in one step: two agent sessions in one worktree must never read half a file."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
 def resolve_ref(project: Path, ref: str) -> str | None:
     completed = run_git(project, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
     if completed.returncode != 0:

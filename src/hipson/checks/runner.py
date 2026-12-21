@@ -78,7 +78,7 @@ def _tail(text: str) -> str:
     return redact_text("\n".join(line[:400] for line in lines))
 
 
-def _env(spec: CheckSpec) -> dict[str, str]:
+def environment(spec: CheckSpec) -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     env["NO_COLOR"] = "1"
@@ -168,7 +168,7 @@ def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | Non
     if deadline is not None and started >= deadline and not spec.unavailable and spec.internal != "skip":
         return _budget_exhausted(spec)
     timeout = spec.timeout if deadline is None else min(spec.timeout, deadline - started)
-    result = _execute(spec, project, plan, timeout)
+    result = execute_spec(spec, project, plan, timeout)
     elapsed = time.monotonic() - started
     if (deadline is not None and spec.internal in ("integrity", "openapi-diff") and elapsed >= timeout
             and result.status is not Status.FAILED):  # a completed failure stays a failure
@@ -183,7 +183,7 @@ def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | Non
     return result
 
 
-def _execute(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
+def execute_spec(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
     if spec.unavailable:
         return CheckResult(id=spec.id, kind=spec.kind, status=Status.UNAVAILABLE, summary=spec.unavailable, fix=spec.fix)
     if spec.internal == "skip":
@@ -208,7 +208,7 @@ def _execute(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> Chec
 
 def _run_spec(spec: CheckSpec, timeout: float, extra_argv: list[str] | None = None, cwd: str | None = None) -> CheckResult:
     argv = [*spec.argv, *(extra_argv or [])]
-    code, output, error = run_process(argv, cwd=cwd or spec.cwd, timeout=timeout, env=_env(spec))
+    code, output, error = run_process(argv, cwd=cwd or spec.cwd, timeout=timeout, env=environment(spec))
     if error == "missing":
         return CheckResult(id=spec.id, kind=spec.kind, status=Status.UNAVAILABLE, summary=output, argv=spec.argv,
                            fix=spec.fix or f"install {Path(argv[0]).name}")
@@ -279,7 +279,7 @@ def _schemathesis(spec: CheckSpec, timeout: float) -> CheckResult:
 # ---------------------------------------------------------------------------- orchestration
 
 def _signature(plan: Plan, keep_going: bool) -> str:
-    payload = json.dumps([plan.base, keep_going, [check.public() for check in plan.checks]], sort_keys=True).encode()
+    payload = json.dumps(["v2", plan.base, keep_going, [check.public() for check in plan.checks]], sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
@@ -354,8 +354,7 @@ def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool
     definite = report["status"] in (Status.PASSED.value, Status.FAILED.value, Status.NOT_APPLICABLE.value)
     if fingerprint and definite and (deadline is None or time.monotonic() < deadline):
         try:
-            (gitutil.state_dir(project) / CACHE_FILE).write_text(json.dumps(report, ensure_ascii=False),
-                                                                 encoding="utf-8")
+            gitutil.write_atomic(gitutil.state_dir(project) / CACHE_FILE, json.dumps(report, ensure_ascii=False))
         except OSError:
             pass
     return report

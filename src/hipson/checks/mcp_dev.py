@@ -33,6 +33,9 @@ TOOLS: dict[str, dict[str, Any]] = {
             "base": {"type": "string", "default": "HEAD"},
             "only": _STR_LIST,
             "keep_going": {"type": "boolean", "default": False},
+            "baseline": {"type": "boolean", "default": False,
+                         "description": "Replay failures on the base and split them into new, changed, inherited, "
+                                        "uncertain. The status stays failed."},
         }},
     },
     "check.guard": {
@@ -78,7 +81,7 @@ def _text(value: Any) -> dict[str, Any]:
 
 
 def call(name: str, arguments: dict[str, Any], project: Path) -> dict[str, Any]:
-    from hipson.checks import codeintel, integrity, regression, runner
+    from hipson.checks import baseline, codeintel, integrity, regression, runner
     from hipson.checks import profile as profiles
     from hipson.checks.cli import build_check_plan
     from hipson.checks.model import render_feedback
@@ -94,8 +97,13 @@ def call(name: str, arguments: dict[str, Any], project: Path) -> dict[str, Any]:
     if name == "check.run":
         mode = str(arguments.get("mode") or "standard")
         plan, _ = build_check_plan(project, mode, base, _strings(arguments.get("only"), "only") or None)
-        report = runner.run_plan(plan, project, keep_going=bool(arguments.get("keep_going")), reuse=True)
+        compare = bool(arguments.get("baseline"))
+        report = runner.run_plan(plan, project, keep_going=bool(arguments.get("keep_going")) or compare, reuse=True)
         header = f"status: {report['status']} ({mode}; {json.dumps(report['counts'])}; {report['duration_ms']} ms)"
+        if compare and report["status"] == "failed":
+            compared = baseline.compare(report, plan, project)
+            header += f"\ncompared with {compared['base'][:12]}: {compared['verdict']} {json.dumps(compared['counts'])}"
+            header += "\n" + baseline.render(compared)
         return _text("\n".join([header, report["feedback"]] + [f"note: {note}" for note in report["notes"]]))
     if name == "check.guard":
         return _text(render_feedback([integrity.as_result(integrity.analyze(project, base))], verbose=True))
