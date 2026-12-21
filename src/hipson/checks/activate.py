@@ -46,8 +46,12 @@ Hipson picks checks from what the project already uses; it never invents a toolc
    Fast change-scoped run: `--mode fast` (what the stop hook runs). Everything: `--mode deep`.
    Statuses: passed, failed, skipped, unavailable, inconclusive, not_applicable. A missing tool is never a pass;
    each pass states what it guarantees (a sampled property test is not a proof).
+   `--baseline` replays failures on the base and splits them into new, changed, inherited and uncertain.
+   Leave inherited ones alone unless the task asks for them, and mention them. The status stays failed.
 2. Fix what failed. Each failure lists file:line, the counterexample or `curl` reproduction, and a rerun command.
 3. Bug fix? Write the regression test first, then `{cmd} prove` - it must fail on the base revision and pass now.
+   `{cmd} prove --gaps` lists the parts of the change that no test notices, `{cmd} prove --gap <id> <test>` shows
+   whether a test closes one. A gap is a missing test or an unintended change, not a proven bug: decide which.
 4. `{cmd} guard` screens the diff for removed tests or assertions, skips, focus, blanket suppressions,
    weakened checker/CI config, trivial asserts and weakened specs. If a weakening is intended, add
    `hipson: allow <rule> -- <reason>` on an added line in that file; the reason is shown to reviewers.
@@ -74,7 +78,7 @@ def _hook_entries(client: str, command: list[str], stop_policy: str = "strict",
     policy = "" if stop_policy == "strict" else f" --policy {stop_policy}"
     policy += " --gaps" if surface_gaps else ""
     return {
-        "SessionStart": [{"hooks": [{"type": "command", "command": f"{base} hook session-start --client {client}",
+        "SessionStart": [{"hooks": [{"type": "command", "command": f"{base} hook session-start --client {client}{policy}",
                                      "timeout": 30}]}],
         "Stop": [{"hooks": [{"type": "command", "command": f"{base} hook stop --client {client}{policy}",
                              "timeout": 300}]}],

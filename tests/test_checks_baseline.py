@@ -279,3 +279,19 @@ def test_enable_writes_the_chosen_policy(tmp_path, policy):
     assert "--policy" not in (project / ".claude" / "settings.local.json").read_text(encoding="utf-8")
     activate.disable(project)
     assert "hipson" not in (project / ".claude" / "settings.local.json").read_text(encoding="utf-8")
+
+
+def test_a_time_limit_that_only_the_full_run_exceeds_is_shown_but_does_not_block(tmp_path):
+    slow = ("import pathlib, time\nfrom hypothesis import given, settings, strategies as st\n"
+            "from shop.stock import label\nMARK = pathlib.Path(__file__).with_name(\"slow.txt\")\n\n\n"
+            "@settings(max_examples=3)\n@given(st.just(\"a\"))\ndef test_slow(code):\n"
+            "    if MARK.exists():\n        time.sleep(0.4)\n    assert label(code)\n\n\n"
+            "def test_after():\n    MARK.unlink(missing_ok=True)\n")
+    project = _shop(tmp_path, **{".gitignore": "__pycache__/\n.hypothesis/\nslow.txt\n", "tests/test_slow.py": slow,
+                                 "shop/stock.py": STOCK.replace("- qty - 1", "- qty")})
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+    (project / "tests" / "slow.txt").write_text("", encoding="utf-8")
+    answer = _hook(project, "stop")
+    assert "decision" not in answer, answer
+    assert "still FAIL" in answer["systemMessage"] and "time limit" in answer["systemMessage"]

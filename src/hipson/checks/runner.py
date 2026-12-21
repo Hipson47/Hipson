@@ -348,23 +348,41 @@ def _load_cache(project: Path) -> dict[str, Any]:
         return {}
 
 
-def _run_parallel(specs: list[CheckSpec], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+def _run_parallel(groups: list[list[CheckSpec]], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+    """Run groups at the same time; the checks inside one group run one after another."""
     processes = _RunningProcesses()
 
-    def worker(spec: CheckSpec) -> CheckResult:
+    def worker(group: list[CheckSpec]) -> list[CheckResult]:
         token = _parallel_processes.set(processes)
         try:
-            return run_check(spec)
+            return [run_check(spec) for spec in group]
         finally:
             _parallel_processes.reset(token)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+    with ThreadPoolExecutor(max_workers=min(4, len(groups))) as pool:
         try:
-            return list(pool.map(worker, specs))
+            return [result for results in pool.map(worker, groups) for result in results]
         except BaseException:
             processes.cancel()
             pool.shutdown(wait=False, cancel_futures=True)  # queued in-process checks must not start
             raise
+
+
+_FUZZERS = ("schemathesis", "schemathesis-rejects")  # in-process, no server, each in its own temporary directory
+
+
+def _run_beside_fuzzers(specs: list[CheckSpec], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+    """Contract fuzzing next to the test suites. Suites still run one after another.
+
+    The app under test may share something with its own tests (a database, a file), so anything but a pass is
+    run again alone and only that result counts.
+    """
+    suites = [spec for spec in specs if spec.internal not in _FUZZERS]
+    groups = [group for group in [suites, *([spec] for spec in specs if spec.internal in _FUZZERS)] if group]
+    ordered = [spec for group in groups for spec in group]
+    results = {id(spec): result for spec, result in zip(ordered, _run_parallel(groups, run_check), strict=True)}
+    return [run_check(spec) if results[id(spec)].status in (Status.FAILED, Status.INCONCLUSIVE) else results[id(spec)]
+            for spec in specs]
 
 
 def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool = False,
@@ -397,7 +415,9 @@ def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool
     for tier in sorted({check.tier for check in plan.checks}):
         specs = [check for check in plan.checks if check.tier == tier]
         if tier <= 1 and len(specs) > 1 and (failed_tier is None or keep_going):
-            tier_results = _run_parallel(specs, run_check)
+            tier_results = _run_parallel([[spec] for spec in specs], run_check)
+        elif tier == 2 and len(specs) > 1 and any(spec.internal in _FUZZERS for spec in specs):
+            tier_results = _run_beside_fuzzers(specs, run_check)
         else:
             tier_results = [run_check(spec) for spec in specs]
         results.extend(tier_results)

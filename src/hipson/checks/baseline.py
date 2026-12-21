@@ -62,6 +62,8 @@ _PYPROJECT_TABLES = (("project", "dependencies"), ("project", "optional-dependen
 _ENVIRONMENT = re.compile(r"\b(ModuleNotFoundError|ImportError|FileNotFoundError|PermissionError|ConnectionError|"
                           r"ConnectionRefusedError|TimeoutError)\b|fixture '[^']+' not found|unable to open database")
 
+_TIMING = re.compile(r"\bDeadlineExceeded\b|\bFlaky(Failure)?\b|Timeout >\d")
+
 
 @dataclass
 class Item:
@@ -74,6 +76,7 @@ class Item:
     base_evidence: str = ""
     command: str = ""
     detail: str = ""
+    timing: bool = False  # only a time limit was exceeded, and not when run alone: shown, but not worth a retry
 
 
 @dataclass
@@ -406,6 +409,8 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return UNCERTAIN, "the test did not run when selected alone"
     if now.status not in ("failed", "error"):
         return UNCERTAIN, "fails in the full selection but passes alone (order-dependent or flaky)"
+    if _TIMING.search(now.evidence):
+        return UNCERTAIN, "a time limit was exceeded, which depends on the machine as much as on the code"
     if not before:
         return UNCERTAIN, "no result from the base"
     first = before[0]
@@ -465,11 +470,16 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
         verdict, why = _judge(now, before) if before or not reason else (UNCERTAIN, reason)
         if verdict == INHERITED:
             verdict, why = examples.get(node, (verdict, why))
+        timed = {found.node for found in result.diagnostics if _TIMING.search(found.message)}
+        slow = node in timed and now is not None and now.status == "passed"
+        if slow:
+            why = "exceeded a time limit in the full run and passes alone (a slow machine looks the same)"
         path, _, name = node.partition("::")
         relative = (PurePosixPath(component) / path).as_posix() if component != "." else path
         if verdict in (INHERITED, CHANGED) and relative in plan.changed and _test_changed(project, plan.base, relative, name):
             verdict, why = UNCERTAIN, "the test itself changed, so its old failure is not comparable"
-        items.append(item(node, verdict, why, now.evidence if now else "", before[0].evidence if before else ""))
+        items.append(replace(item(node, verdict, why, now.evidence if now else "", before[0].evidence if before else ""),
+                             timing=slow))
     return items
 
 

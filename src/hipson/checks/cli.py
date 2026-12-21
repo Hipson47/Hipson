@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
 
@@ -188,6 +189,17 @@ def command_disable(args: argparse.Namespace) -> int:
     result = activate.disable(project, dry_run=args.dry_run)
     _emit(result, args.json, activate.render(result))
     return 0 if not result.get("errors") else 1
+
+
+def hook_main() -> int:
+    """`python -m hipson hook ...` with only the verification commands loaded (same options as the full CLI)."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):  # hook payloads are UTF-8 on every OS, as in hipson.cli.main
+        if isinstance(stream, TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", newline=None if stream is sys.stdin else "\n")
+    parser = argparse.ArgumentParser(prog="hipson")
+    register(parser.add_subparsers(dest="command", required=True))
+    args = parser.parse_args()
+    return int(args.func(args))
 
 
 def register(subparsers: Any) -> None:

@@ -84,7 +84,15 @@ def _prune(folder: Path) -> None:
             pass
 
 
-def context_note(command: str) -> str:
+def context_note(command: str, policy: str = "strict", surface_gaps: bool = False) -> str:
+    if policy == "baseline":
+        return ("Hipson verification runs by itself in this repository when you stop: change-scoped lint and types, the tests "
+                "your change affects, API contracts and a guard against weakened tests. It holds the stop only for failures "
+                "that this change caused; failures that were there before are recognized by replaying them on the base "
+                "revision, so you do not need to stash or check that yourself, and you should not fix them unless asked. "
+                + ("Once per session it may also ask about changed behaviour that no test notices. " if surface_gaps else "")
+                + f"You do not need to run Hipson before stopping. On demand: `{command} check --baseline`; for a bug fix, "
+                f"`{command} prove` shows that the new test fails without it. Details: skill hipson-verify.")
     return (
         "Hipson verification is enabled in this repository. When you stop, it runs `" + command + " check --mode fast`"
         " on your change (integrity guard, lint/types on changed files, impacted tests, API contracts) and blocks"
@@ -121,7 +129,7 @@ def run(event: str, *, client: str, budget: int, mode: str, stdin: TextIO, stdou
         session_file = _session_file(project, str(payload.get("session_id") or "default"))
         state = _load(session_file)
         if event == "session-start":
-            return _session_start(project, payload, state, session_file, say)
+            return _session_start(project, payload, state, session_file, say, policy, surface_gaps)
         return _stop(project, state, session_file, deadline, mode, client, say, policy, surface_gaps)
     except Exception as exc:  # a hook must never crash the agent; the error is shown instead
         say({"systemMessage": f"hipson {event} hook error (stop allowed): {type(exc).__name__}: {exc}"[:500]})
@@ -138,14 +146,16 @@ def _dirty_sources(project: Path) -> list[str]:
             and not path.lower().endswith((".md", ".txt", ".rst"))][:200]
 
 
-def _session_start(project: Path, payload: dict[str, Any], state: dict[str, Any], session_file: Path, say: Any) -> int:
+def _session_start(project: Path, payload: dict[str, Any], state: dict[str, Any], session_file: Path, say: Any,
+                   policy: str = "strict", surface_gaps: bool = False) -> int:
     _prune(session_file.parent)
     source = str(payload.get("source") or "startup")
     if not (source in ("resume", "compact", "clear") and state.get("base")):
         state = {"base": gitutil.resolve_ref(project, "HEAD") or "", "blocks": 0, "started": int(time.time()),
                  "source": source, "dirty": _dirty_sources(project)}
         _save(session_file, state)
-    say({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context_note(hipson_command())}})
+    say({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
+                                context_note(hipson_command(), policy, surface_gaps)}})
     return 0
 
 
@@ -219,7 +229,8 @@ def _stop_compared(project: Path, plan: Any, report: dict[str, Any], state: dict
     comparison = _compared(project, plan, report, state, deadline)
     tally = comparison["counts"]
     mine = tally.get(baseline.NEW, 0) + tally.get(baseline.CHANGED, 0)
-    unsure = tally.get(baseline.UNCERTAIN, 0)
+    unsure_items = [item for item in comparison["items"] if item["verdict"] == baseline.UNCERTAIN]
+    unsure = sum(not item.get("timing") for item in unsure_items)
     old = tally.get(baseline.INHERITED, 0)
     details = f"{command} check --mode {mode} --baseline --base {comparison['base'][:12]}"
     raised = state.setdefault("raised", [])
@@ -250,8 +261,9 @@ def _stop_compared(project: Path, plan: Any, report: dict[str, Any], state: dict
     if mine:
         names = [item["id"] for item in comparison["items"] if item["verdict"] in (baseline.NEW, baseline.CHANGED)]
         parts.append(f"{mine} NEW failure(s) remain after {MAX_BLOCKS} attempts ({', '.join(names[:3])})")
-    if unsure:
-        parts.append(f"{unsure} failure(s) could not be attributed")
+    if unsure_items:
+        first = unsure_items[0]
+        parts.append(f"{len(unsure_items)} failure(s) could not be attributed ({first['id']}: {first['reason']})")
     if old and old_id not in raised:
         raised.append(old_id)
         first = next(item for item in comparison["items"] if item["verdict"] == baseline.INHERITED)

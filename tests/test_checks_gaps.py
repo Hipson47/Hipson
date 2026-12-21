@@ -125,6 +125,15 @@ def test_new_code_is_checked_statement_by_statement(tmp_path):
     assert gaps.prove_gap(project, guard, ["tests/test_rename.py"])["verdict"] == "covered"
 
 
+def test_an_insertion_inside_an_existing_function_is_one_piece_and_a_new_function_is_not(tmp_path):
+    project = _repo(tmp_path, GREEN)
+    _edit(project, "shop/notes.py", "    def remove_tag(self, tag):\n",
+          "    def count(self):\n        return len(self.rows)\n\n    def remove_tag(self, tag):\n"
+          "        if tag == 'old':\n            self.rows.clear()\n")
+    kinds = [(item.kind, item.added[0].strip()) for item in gaps.pieces(project, "HEAD", ["shop/notes.py"])]
+    assert ("undo", "if tag == 'old':") in kinds and not any("def count" in text for _, text in kinds)
+
+
 def test_a_broken_copy_missing_tests_or_no_time_is_never_reported_as_verified(tmp_path):
     project = _repo(tmp_path, {**GREEN, ".gitignore": "__pycache__/\n.hypothesis/\nlocal.txt\n",
                                "tests/test_local.py": "from pathlib import Path\nimport shop.notes\n\n\ndef test_local():\n"

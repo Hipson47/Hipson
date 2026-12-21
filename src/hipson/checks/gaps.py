@@ -150,11 +150,35 @@ def _with_imports(mutated: str, old: str) -> str:
     return "".join([*lines[:after], *(text + "\n" for text in dict.fromkeys(missing)), *lines[after:]])
 
 
+def _only_new_definitions(block: range, source: list[str], tree: ast.Module, old_names: set[str]) -> bool:
+    """True for an insertion made only of new functions, classes or imports: undoing it just breaks their callers."""
+    covered: set[int] = set()
+    bodies = [tree.body, *(node.body for node in ast.walk(tree) if isinstance(node, ast.ClassDef))]
+    for node in (node for body in bodies for node in body):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.Import | ast.ImportFrom):
+            continue
+        start = min([node.lineno, *[item.lineno for item in getattr(node, "decorator_list", [])]])
+        end = node.end_lineno or node.lineno
+        if start in block and end in block and getattr(node, "name", None) not in old_names:
+            covered.update(range(start, end + 1))
+    return all(number in covered for number in block
+               if source[number - 1].strip() and not source[number - 1].lstrip().startswith("#"))
+
+
 def _undo_pieces(path: str, old: str, new: str) -> list[Piece]:
     before, after = old.splitlines(keepends=True), new.splitlines(keepends=True)
     codes = [code for code in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
              if code[0] != "equal"]
     current = _meaning(new)
+    try:
+        tree = ast.parse(new)
+        old_names = {node.name for node in ast.walk(ast.parse(old))
+                     if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)}
+    except (SyntaxError, ValueError):
+        return []
+    # new definitions are judged through the statements inside them (see _drop_pieces)
+    codes = [code for code in codes if code[0] != "insert"
+             or not _only_new_definitions(range(code[3] + 1, code[4] + 1), after, tree, old_names)]
     found: list[Piece] = []
 
     def piece(group: list[Any]) -> Piece | None:
@@ -305,6 +329,11 @@ class _Copies:
         shutil.rmtree(self.scratch, ignore_errors=True)
 
 
+def _only_timing(run: regression.Run) -> bool:
+    failed = re.findall(r"^FAILED \S+.*$", run.output, re.MULTILINE)
+    return bool(failed) and all(re.search(r"DeadlineExceeded|\bFlaky", line) for line in failed)
+
+
 def _affected(project: Path, profile: Profile, path: str, changed: list[str]) -> list[str]:
     tests = codeintel.python_impact(project, profile, [path])["affected_tests"]
     return sorted(tests, key=lambda test: (test not in changed, test))  # tests of this change notice first
@@ -350,48 +379,68 @@ def find(project: Path, base: str = "HEAD", *, budget: float = 90, limit: int = 
 
 
 def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], deadline: float) -> str:
-    controls = {component.root: (component, tests) for _, component, tests in jobs}
-    workers = max(1, min(4, (os.cpu_count() or 2) // 2, len(jobs) + len(controls)))
+    components = {component.root: component for _, component, _ in jobs}
+    workers = max(1, min(6, (os.cpu_count() or 2) // 2, len(jobs)))
     try:
-        copies = _Copies(project, {component.root for _, component, _ in jobs}, workers)
+        copies = _Copies(project, set(components), workers)
     except (OSError, RuntimeError) as exc:
         return f"the tree could not be copied: {exc}"
     try:
         tree = copies.scratch / "0" / "tree"
-        for component, _ in controls.values():
+        for component in components.values():
             python = toolchain.python_for(project / component.root, project) or ["python3"]
             outside = regression.probe_imports(python, tree / component.root, tree)
             if outside:
                 return outside
 
+        failing: dict[str, list[tuple[Piece, str]]] = {root: [] for root in components}
+
+        def attempt(item: Piece, component: Component, tests: list[str]) -> regression.Run:
+            change = (item.path, item.mutated)
+            run = copies.run(component, tests, change, max(1.0, deadline - time.monotonic()))
+            if run.code and _only_timing(run):  # a slow moment is not a test that notices the change
+                run = copies.run(component, tests, change, max(1.0, deadline - time.monotonic()))
+            return run
+
         def judge(job: tuple[Piece, Component, list[str]]) -> None:
             item, component, tests = job
-            remaining = deadline - time.monotonic()
-            if remaining <= 1:
+            if deadline - time.monotonic() <= 1:
                 item.detail = "no time left"
                 return
-            run = copies.run(component, tests, (item.path, item.mutated), remaining)
+            run = attempt(item, component, tests[:1])  # the likeliest file first: most pieces are noticed there
+            if run.code in (0, 5) and tests[1:]:
+                passed = run.passed
+                run = attempt(item, component, tests[1:])
+                run.passed = passed + run.passed
             if run.code == 0:
                 item.verdict = "unnoticed"
                 item.detail = f"without it {len(run.passed)} test(s) in {len(tests)} file(s) still pass"
             elif run.code is None:
                 item.detail = "the tests did not finish" if deadline - time.monotonic() <= 1 else "no test runner"
+            elif _only_timing(run):
+                item.detail = "only a time limit failed without it"
             elif regression.interface_only(run):
                 item.verdict, item.detail = "dependent", "the rest of the change needs it, so it cannot be judged alone"
             else:
                 item.verdict, item.detail = "noticed", f"{run.failed[0] if run.failed else 'a test'} fails without it"
+                failing[component.root].append((item, run.failed[0] if run.failed else tests[0]))
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            clean = [pool.submit(copies.run, component, tests, None, max(1.0, deadline - time.monotonic()))
-                     for component, tests in controls.values()]
             list(pool.map(judge, jobs))
-            bad = [run for run in (future.result() for future in clean) if run.code != 0]
-        if bad and any(item.verdict == "noticed" for item, _, _ in jobs):
-            for item, _, _ in jobs:
-                if item.verdict == "noticed":
-                    item.verdict, item.detail = "not-run", "the tests do not pass in an unchanged copy of the tree"
-            return "the affected tests do not pass in an unchanged copy of the tree" + (
-                f" ({bad[0].failed[0]})" if bad[0].failed else "")
+        broken = ""
+        for root, noticed in failing.items():  # a test that also fails in an unchanged copy noticed nothing
+            if not noticed:
+                continue
+            nodes = sorted({node for _, node in noticed})
+            control = copies.run(components[root], nodes, None, max(5.0, deadline - time.monotonic()), first_failure=False)
+            if control.code == 0:
+                continue
+            for item, node in noticed:
+                if not control.failed or node in control.failed:
+                    item.verdict, item.detail = "not-run", f"{node} does not pass in an unchanged copy of the tree"
+                    broken = node
+        if broken:
+            return f"{broken} does not pass in an unchanged copy of the tree"
         return ""
     finally:
         copies.close()
