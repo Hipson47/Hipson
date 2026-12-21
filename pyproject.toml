@@ -34,7 +34,9 @@ Issues = "https://github.com/Hipson47/Hipson/issues"
 
 [project.optional-dependencies]
 dev = [
+    "ast-grep-cli>=0.51.4",
     "bandit>=1.9.4",
+    "hypothesis>=6.177.1",
     "mutmut>=3.8.0",
     "mypy>=2.1.0",
     "pip-audit>=2.10.0",
@@ -44,7 +46,9 @@ dev = [
 
 [dependency-groups]
 dev = [
+    "ast-grep-cli>=0.51.4",
     "bandit>=1.9.4",
+    "hypothesis>=6.177.1",
     "mutmut>=3.8.0",
     "mypy>=2.1.0",
     "pip-audit>=2.10.0",
@@ -67,7 +71,8 @@ hipson = ["assets/**/__pycache__/*", "assets/**/*.pyc", "assets/**/*.pyo"]
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-extend-exclude = ["skills/external"]
+# hipson: allow config-weakened -- fixtures are standalone sample projects with their own pyproject and seeded defects
+extend-exclude = ["skills/external", "examples/fixtures", "eval"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -232,3 +237,24 @@ min_total = 3418
 max_survived = 667
 max_no_tests = 7
 max_timeout = 0
+
+[tool.hipson.checks]
+# Hipson's own verification profile for `hipson check` (docs/VERIFICATION_ENV.md).
+# Agent e2e scenarios and verification fixtures are separate projects with their own checks.
+exclude = ["e2e/agents/scenarios/*", "examples/fixtures/*", "eval/*"]
+
+[tool.hipson.checks.override."python.pytest"]
+# Full runs use the dependency-free runner CI uses; fast mode keeps impact-selected pytest files.
+modes = ["standard", "deep"]
+argv = ["{python}", "scripts/run_tests.py"]
+parser = "generic"
+timeout = 1200
+
+[[tool.hipson.checks.check]]
+# The security lint CI runs on every push (.github/workflows/ci.yml), so a local check matches CI.
+id = "bandit"
+argv = ["{python}", "-m", "bandit", "-q", "-r", "src", "-c", "pyproject.toml"]
+kind = "lint"
+tier = 1
+modes = ["standard", "deep"]
+timeout = 300

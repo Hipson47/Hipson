@@ -1,0 +1,13 @@
+# D04: qty 0 accepted (positive-quantity check lets zero through)
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -35,7 +35,7 @@
+ }
+ 
+ function assertPositiveQuantity(qty: number): void {
+-  if (!Number.isSafeInteger(qty) || qty <= 0) {
++  if (!Number.isSafeInteger(qty) || qty < 0) {
+     throw new CartError("INVALID_QUANTITY", "Quantity must be a positive integer.");
+   }
+ }

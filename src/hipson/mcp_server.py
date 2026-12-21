@@ -28,7 +28,7 @@ from hipson.project import resolve_project
 from hipson.redaction import is_sensitive_path, redact_text
 from hipson.task_calls import DEFAULT_STALE_DAYS, MAX_STALE_DAYS, MIN_STALE_DAYS, cleanup_project, task_lookup_calls
 
-MCPProfile = Literal["full", "lead"]
+MCPProfile = Literal["full", "lead", "dev"]  # dev: lean verification tools (hipson.checks.mcp_dev)
 MCP_PROFILES = get_args(MCPProfile)
 
 MCP_TOOL_NAMES = (
@@ -476,6 +476,10 @@ MCP_INPUT_SCHEMAS: dict[str, dict[str, Any]] = {
 
 def server_catalog(*, project_path: str | Path = ".", profile: MCPProfile = "full") -> dict[str, Any]:
     project = resolve_project(str(project_path))
+    if profile == "dev":
+        from hipson.checks import mcp_dev
+
+        return mcp_dev.catalog(project)
     return {
         "artifact_kind": "hipson.mcp_server_catalog",
         "schema_version": SCHEMA_VERSION,
@@ -676,6 +680,13 @@ def _handle_request(line: str, *, project: Path, profile: MCPProfile = "full") -
     if method.startswith("notifications/"):
         return None
     try:
+        if profile == "dev":
+            from hipson.checks import mcp_dev
+
+            handled = mcp_dev.handle(method, params, project)
+            if handled is not None:
+                return _result(request_id, handled)
+            return _error(request_id, -32601, f"Unknown method: {method}")
         if method == "initialize":
             return _result(
                 request_id,

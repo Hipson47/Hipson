@@ -1,0 +1,138 @@
+"""Small, side-effect-free git helpers for change detection and tree fingerprints.
+
+Configured clean/smudge/process filter drivers are disabled for every diff so reading a diff never
+executes repository-configured commands; textconv and external diff drivers are disabled too.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+from pathlib import Path
+
+TIMEOUT = 60
+
+
+def run_git(project: Path, *args: str, check: bool = False, timeout: int = TIMEOUT) -> subprocess.CompletedProcess[bytes]:
+    completed = subprocess.run(["git", "-C", str(project), *args], capture_output=True, timeout=timeout)
+    if check and completed.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {completed.stderr.decode('utf-8', 'replace').strip()}")
+    return completed
+
+
+def git_root(path: Path) -> Path | None:
+    try:
+        completed = run_git(path, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return Path(completed.stdout.decode("utf-8", "surrogateescape").strip())
+
+
+def git_dir(project: Path) -> Path | None:
+    completed = run_git(project, "rev-parse", "--absolute-git-dir")
+    if completed.returncode != 0:
+        return None
+    return Path(completed.stdout.decode("utf-8", "surrogateescape").strip())
+
+
+def state_dir(project: Path) -> Path:
+    """Per-worktree Hipson state inside the git dir (never tracked, never in the working tree)."""
+    base = git_dir(project)
+    path = (base / "hipson") if base else (project / ".hipson" / "state")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def resolve_ref(project: Path, ref: str) -> str | None:
+    completed = run_git(project, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.decode().strip()
+
+
+def _filter_overrides(project: Path) -> list[str]:
+    completed = run_git(project, "config", "--null", "--name-only", "--get-regexp", r"^filter\.")
+    overrides: list[str] = []
+    if completed.returncode == 0:
+        for key in sorted(set(completed.stdout.split(b"\0")) - {b""}):
+            leaf = key.rsplit(b".", 1)[-1]
+            if leaf in (b"clean", b"smudge", b"process"):
+                overrides += ["-c", os.fsdecode(key) + "="]
+            elif leaf == b"required":
+                overrides += ["-c", os.fsdecode(key) + "=false"]
+    return overrides
+
+
+def untracked(project: Path) -> list[str]:
+    completed = run_git(project, "ls-files", "-z", "--others", "--exclude-standard")
+    if completed.returncode != 0:
+        return []
+    return [name for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
+
+
+def changed_files(project: Path, base: str = "HEAD") -> list[str]:
+    """Paths changed in the working tree relative to `base` (staged, unstaged, deleted) plus untracked files."""
+    names: list[str] = []
+    if resolve_ref(project, base):
+        completed = run_git(project, *_filter_overrides(project), "diff", "--no-ext-diff", "--no-textconv",
+                            "--name-only", "-z", base, "--")
+        if completed.returncode == 0:
+            names = [name for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
+    else:
+        completed = run_git(project, "ls-files", "-z")
+        names = [name for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
+    for name in untracked(project):
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def diff_text(project: Path, base: str = "HEAD", *, context: int = 0) -> str:
+    """Unified diff of the working tree against `base`, plus untracked files rendered as additions."""
+    parts: list[str] = []
+    if resolve_ref(project, base):
+        completed = run_git(project, *_filter_overrides(project), "-c", "core.quotepath=off", "diff",
+                            "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", f"-U{context}", base, "--")
+        parts.append(completed.stdout.decode("utf-8", "replace"))
+    for name in untracked(project):
+        path = project / name
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data[:8000] or len(data) > 2_000_000:
+            continue
+        lines = data.decode("utf-8", "replace").splitlines()
+        body = "\n".join("+" + line for line in lines)
+        parts.append(f"diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n"
+                     f"@@ -0,0 +1,{len(lines)} @@\n{body}\n")
+    return "".join(parts)
+
+
+def show(project: Path, ref: str, path: str) -> str | None:
+    """Raw blob content of `path` (repository-root relative) at `ref`; no textconv, no filters."""
+    completed = run_git(project, "cat-file", "blob", f"{ref}:{path}")
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.decode("utf-8", "replace")
+
+
+def fingerprint(project: Path, base: str = "HEAD") -> str:
+    """Identity of HEAD plus the content of every changed or untracked path (fast; no full-tree hash)."""
+    digest = hashlib.sha256(b"hipson-check-fp-v1\0")
+    head = resolve_ref(project, "HEAD") or "none"
+    digest.update(head.encode() + b"\0")
+    for name in sorted(changed_files(project, "HEAD")):
+        digest.update(os.fsencode(name) + b"\0")
+        path = project / name
+        try:
+            if path.is_file():
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+            else:
+                digest.update(b"<missing>")
+        except OSError:
+            digest.update(b"<unreadable>")
+    return digest.hexdigest()

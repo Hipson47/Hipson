@@ -1,0 +1,252 @@
+# Verification environment
+
+Hipson's verification layer makes a coding agent (Claude Code, Codex, or a person) check its own change
+with the project's real tools before it calls the work done. Hipson adds no model calls, starts no background
+service, and needs no lead/worker setup or task ledger.
+
+```
+hipson profile                 # what this project uses: components, test/type/lint tools, APIs, formal models
+hipson check                   # run the checks that fit this change (fast | standard | deep)
+hipson guard                   # find weakened tests, assertions, type checks or specs in the diff
+hipson prove [tests...]        # show that new tests fail on the base revision and pass now
+hipson code search|rewrite|impact|refs|symbols   # structural search (ast-grep) and change impact
+hipson enable / disable        # project-local hooks + skill for Claude Code and Codex (reversible)
+hipson mcp serve --stdio --profile dev           # the same, as six compact MCP tools
+```
+
+The task ledger, the `full`/`lead` MCP profiles and the multi-agent commands still work as before. They are
+optional.
+
+## Why verification first
+
+Agents tend to stop when the code *looks* finished. The expensive failures are:
+
+- a test suite that was never run, or ran nothing;
+- tests that pass because an assertion or a test was removed;
+- an API change that breaks the committed contract;
+- an edge case that no example test covers.
+
+Hipson cannot write the missing test for the agent. It makes sure that:
+
+1. the checks the project already has are actually run, and only the ones the change touches;
+2. their results are honest. A tool that is missing, crashed, timed out or ran nothing is never reported as passed;
+3. the agent sees an actionable failure: file:line, the shrunk counterexample, and a `curl` or seed that
+   reproduces it;
+4. "done" is blocked while a check fails (Stop hook, at most three times, then the user decides);
+5. weakening the verification is visible and needs a written reason.
+
+## Quick start
+
+```bash
+cd your-repo
+hipson profile                 # inspect what was detected
+hipson check --plan            # see what would run for the current change
+hipson check                   # run it (standard mode)
+hipson enable --client claude  # Stop + SessionStart hooks and a skill, in .claude/settings.local.json
+hipson enable --client codex   # .codex/hooks.json + .agents/skills (Codex asks you to trust hooks via /hooks)
+hipson disable                 # remove exactly what enable added
+```
+
+`enable` never touches global settings, permissions, sandbox modes or MCP servers outside the project.
+`--shared` writes the team file `.claude/settings.json` instead of the personal one, `--mcp` registers the
+`hipson-dev` MCP server in `.mcp.json`, and `--agents-md` adds a short marked section to `AGENTS.md`. Every
+file is backed up under `.git/hipson/backups/<stamp>/` first, and `--dry-run` shows the plan.
+
+## Modes and check selection
+
+| Mode | Use | What runs |
+|---|---|---|
+| `fast` | Stop hook, inner loop | integrity guard; type/lint on changed files; tests selected by the import graph (Python) or the runner's related-test mode (vitest/jest); API checks only when API files changed |
+| `standard` | before handing work back (default) | every applicable checker for the touched components, the full test suite of those components, contract checks |
+| `deep` | before a PR or release | everything in standard for all components, plus model checking, Kani proofs, Schemathesis fuzzing and migration checks where configured |
+
+Checks run in tiers. Tier 0 is the integrity guard. Tier 1 holds static checks, which run in parallel. Tier 2 holds tests. Tier 3 holds fuzzing, model checking and proofs. Later tiers are skipped after a failure unless you pass `--keep-going`.
+
+| Detected | Check ids |
+|---|---|
+| any git repository | `integrity.guard` |
+| Python + pytest / Hypothesis | `python.pytest` (fast mode: impacted tests only) |
+| Python + mypy / pyright / ruff | `python.mypy`, `python.pyright`, `python.ruff` |
+| FastAPI app (module-level or factory) | `python.schemathesis` (contract-first, in-process ASGI, no network) |
+| committed `openapi.json|yaml` | `api.openapi-diff` (breaking changes vs base), `api.openapi-drift` (implementation vs committed contract) |
+| TypeScript / JavaScript | `ts.typecheck`, `js.lint`, `js.test` (vitest/jest; fast-check failures carry seed and path) |
+| Rust | `rust.check`, `rust.test`, `rust.kani` (standard when a file with proof harnesses changed, always in deep; never in fast) |
+| Quint models (`*.qnt`) | `quint.typecheck`, `quint.test`, `quint.run` (simulation), `quint.verify` (deep, needs Java) |
+| Alembic / Django migrations | `db.alembic-check`, `db.django-migrations` |
+| `[[tool.hipson.checks.check]]` | `custom.<id>` |
+
+## Statuses and what a pass means
+
+| Status | Meaning | `hipson check` exit |
+|---|---|---|
+| `passed` | the check ran and found nothing, within the guarantee below | 0 |
+| `failed` | the check ran and found a problem | 1 |
+| `inconclusive` | it ran but proves nothing: timeout, crash, zero tests ran, tree changed during the run | 3 |
+| `unavailable` | the tool is not installed or cannot run here (the fix is shown) | 3 |
+| `skipped` | not run by selection (an earlier tier failed, or the mode leaves it out) | 0 |
+| `not_applicable` | nothing to check (no code of that kind) | 0 |
+
+Overall status follows a fixed precedence. `failed` beats everything. Any `inconclusive` or `unavailable` then makes the run inconclusive. `passed` comes next, then `skipped`, then `not_applicable`. Results are bound to a fingerprint of the tree. If the tree changes while checks run, the run is inconclusive. `--reuse` returns cached results only for an identical tree, base commit, plan and `--keep-going`. Only definite outcomes (passed, failed, not applicable) are cached, so a timeout, a missing tool or a tree change is retried on the next run. When no file changed against the base, `check` reports `not_applicable`, not `passed`, and says how to run everything (`--all` or `--mode deep`).
+
+Every pass prints what it guarantees. The guarantee depends on the kind of check:
+
+| Kind | Guarantee |
+|---|---|
+| example tests | the selected tests passed on this exact tree; behaviour they do not exercise is unknown |
+| property-based tests (Hypothesis, fast-check, proptest) | no counterexample in the sampled inputs; not a proof |
+| contract fuzzing (Schemathesis) | no server error or schema violation in the generated cases; sampled, stateless |
+| model simulation (`quint run`) | no invariant violation in the sampled traces; not exhaustive |
+| bounded model checking (`quint verify`, Kani) | no violation in any execution up to the configured bound; nothing beyond it |
+| integrity | no unacknowledged weakening in the diff |
+| regression proof | the test fails on the base tree and passes now |
+
+## Verification integrity (`hipson guard`)
+
+The guard reads the diff against the base and reports these findings:
+
+- deleted test files, removed tests (matched by qualified name across the change), and assertions removed from a test that still exists;
+- added skips (`@pytest.mark.skip`, `pytestmark = ...skip`, `it.skip`, `#[ignore]`) and `.only`;
+- trivial asserts and exit hacks (`assert True`, `sys.exit(0)` in tests);
+- blanket suppressions (`# type: ignore`, `# noqa`, `@ts-ignore`, `eslint-disable`). Scoped suppressions are only warnings;
+- weakened checker or CI configuration, compared by value: `strict` true→false, a lower `fail_under`, `continue-on-error`, new `exclude`/`ignore`/`omit` entries, and disabled Hipson checks;
+- removed constraints from OpenAPI/JSON Schema/Quint specifications;
+- mocks that force a verifier to succeed (warning).
+
+Patterns inside string literals do not count. Python uses `tokenize`, other languages use a literal strip. An intended weakening is acknowledged with a reason. The reason goes in a code comment on an added line of the same file:
+
+```python
+# hipson: allow skip-added -- flaky on CI until #123 lands
+```
+
+You can also add a line to `.hipson/allow`: `<rule> <path-glob> -- <reason>`. A missing reason is reported. Acknowledged findings are listed and do not block.
+
+## Regression proof (`hipson prove`)
+
+`prove` extracts the base revision with `git archive` into a scratch directory. It does not check out anything or change the repository. It overlays the current test files and `conftest.py`, runs the selected tests there, and then runs them on the current tree. The verdicts:
+
+- `detects`: the tests fail on the base with an assertion-level failure and pass now;
+- `not-detected`: they also pass on the base;
+- `current-fails`: they fail now;
+- `inconclusive`: on the base they never reached an assertion (import, collection, setup or compile error, or a missing function), or no test ran.
+
+Tests are given as files or as pytest node ids (`tests/test_x.py::test_y`). For Python, the report also lists
+selected tests that pass on the base too. Those tests detect nothing, which is normal for tests that cover existing
+behaviour, but they are named so that a "detects" verdict is never read as "every new test detects".
+
+Python imports are checked to resolve inside the base copy. This stops an editable install of the current tree from making the "base" run test the new code.
+
+## Code intelligence
+
+`hipson code` does not replace a language server. Agents with native LSP support (Claude Code plugins,
+editors) or Serena should use it for type-resolved definitions and references. Hipson adds what an LSP does
+not:
+
+- `code search PATTERN [--lang]` and `code rewrite PATTERN --to REPLACEMENT` use ast-grep for structural
+  search and rewrite. A rewrite is a dry run unless you pass `--apply`;
+- `code impact` lists changed symbols, dependent modules from the Python import graph, and the tests that
+  exercise them. Fast mode uses it to select tests;
+- `code refs NAME` is a word-boundary `git grep`. It is labelled as textual and not type-resolved.
+
+## MCP (`--profile dev`)
+
+`hipson mcp serve --stdio --profile dev --project .` exposes six tools: `project.profile`, `check.run`,
+`check.guard`, `check.prove`, `code.search` and `code.impact`. The `tools/list` response is under 3 KB, and the
+test suite asserts this. The ledger tools stay in the `full` and `lead` profiles.
+
+## Configuration
+
+Put the settings in `pyproject.toml` under `[tool.hipson.checks]`, or in `.hipson/checks.toml` with the same keys:
+
+```toml
+[tool.hipson.checks]
+exclude = ["examples/fixtures/*"]      # paths the profile ignores
+asgi_app = "myapp.api:create_app()"    # when the ASGI app cannot be detected
+schemathesis_checks = "default"        # or "all" (adds negative-data checks; noisy with lax validation)
+
+[tool.hipson.checks.override."python.pytest"]
+modes = ["standard", "deep"]
+argv = ["{python}", "scripts/run_tests.py"]
+parser = "generic"
+timeout = 1200
+
+[[tool.hipson.checks.check]]
+id = "smoke"
+argv = ["make", "smoke"]
+modes = ["deep"]
+
+[[tool.hipson.checks.check]]            # e.g. a CI step that should also run locally
+id = "bandit"
+argv = ["{python}", "-m", "bandit", "-q", "-r", "src", "-c", "pyproject.toml"]
+kind = "lint"
+tier = 1
+modes = ["standard", "deep"]
+```
+
+`{python}` is replaced by the project's interpreter (its virtualenv when there is one), both in overrides and in custom
+checks.
+
+A change that disables or empties a check here is reported by the guard.
+
+## Optional tools
+
+Nothing below is required. A missing tool shows up as `unavailable` with an install hint. It is never shown as passed.
+
+| Tool | Used for | Install |
+|---|---|---|
+| ast-grep (`ast-grep-cli`) | structural search/rewrite | `uv add --dev ast-grep-cli` |
+| Hypothesis / fast-check / proptest | property-based tests | project dev dependency |
+| Schemathesis | API contract fuzzing | `uv add --dev schemathesis` |
+| Quint | model typecheck/test/simulation | `npm i -D @informalsystems/quint` |
+| Java 17+ (Apalache) | `quint verify` bounded model checking | a JRE |
+| Kani | Rust bounded proofs | `cargo install --locked kani-verifier && cargo kani setup` |
+
+## Measured overhead
+
+These numbers were measured locally on WSL Ubuntu (Hipson on Python 3.13, fixtures on 3.12) on 2026-12-20/21. They are not benchmarks from other machines.
+
+| What | Time |
+|---|---|
+| `hipson profile` on Hipson (402 files) | ~21 ms |
+| plan construction on Hipson | ~38 ms (`check --plan` 0.19 s wall incl. interpreter start) |
+| Stop hook, no change since session start | 0.17 s, silent |
+| Stop hook, defect in the Python fixture (fast mode) | 5.9–7.4 s, blocks with the failure |
+| Stop hook, repeated on the same tree | 0.2–0.3 s (cached result) |
+| Stop hook inside a real Claude Code session on the Python fixture (A/B/C eval, fast mode, passing) | 6.9–8.8 s per stop |
+| `check --mode deep` on the Python fixture | 8–11 s |
+| `check` on the TypeScript fixture | 1.7–2.9 s |
+| `check --mode deep` on the Quint fixture | 2.5 s |
+| `check --mode standard` on Hipson (full suite via override) | ~650 s |
+
+## Fixtures and what they show
+
+`examples/fixtures/` holds small standalone projects with seeded defects. `eval/hidden/` holds acceptance tests
+used only to score evaluations. The results below come from `hipson check` on fresh copies with real tools:
+
+| Fixture | Caught | Not caught (no existing check covers it) |
+|---|---|---|
+| `py-orders` (FastAPI + SQLite, 8 defects), deep | invalid transition and inconsistent state (Hypothesis), broken contract (OpenAPI drift), empty input crash (Schemathesis) | missing validation, data loss on cancel, missing `ORDER BY`, stale cache |
+| `ts-cart` (vitest + fast-check, 6 defects) | 6/6, each with a shrunk counterexample and replay seed | none |
+| `quint-orders` (2 defects) | 2/2, with a counterexample trace | none (`quint verify` unavailable without Java) |
+| `rust-kani` (2 defects) | both by Kani; `cargo test` passes on both | none |
+
+The uncaught Python defects need new tests. Hipson's part there is to make the agent run what exists, to block
+when it fails, and to prove with `hipson prove` that a newly written test detects the bug.
+
+## Limitations
+
+- Stop hooks are cooperative. An agent or a user can ignore a block after three attempts, edit settings or run
+  outside the hook. The guard and statuses make that visible; they do not enforce it.
+- Pattern-based guard rules are heuristics. They can miss creative weakening, and an intended change needs an acknowledgement.
+- Schemathesis runs statelessly. Operations that need prior state (an existing order, a known SKU) are only
+  covered by the drift check and by tests.
+- Fast mode's Python test selection follows static imports. Dynamic imports and plugin registries can hide a dependency. Standard mode runs the full suites of touched components.
+- Codex hooks run only after you trust them with `/hooks`. Without that, Codex has the skill and the CLI.
+
+## Rollback
+
+`hipson disable` removes the hook entries, skills, MCP entry and AGENTS.md section that `enable` added. It keeps
+user hooks that share a matcher group, skill files you edited or that Hipson has no creation record for, and anything
+that existed before. The `.git/info/exclude` line that keeps `.claude/settings.local.json` out of commits stays; it is
+local to the clone and harmless. The backups stay
+in `.git/hipson/backups/`. The verification commands write only under `.git/hipson/` (session base, last-check
+cache, backups). Deleting that directory removes all state.

@@ -1,0 +1,9 @@
+# Stale cache (no invalidation on price update)
+diff --git a/orders/pricing.py b/orders/pricing.py
+--- a/orders/pricing.py
++++ b/orders/pricing.py
+@@ -16,4 +16,3 @@
+     def update(self, sku: str, unit_price_cents: int) -> None:
+         with self._lock:
+             self._prices[sku] = unit_price_cents
+-            self._cache.pop(sku, None)

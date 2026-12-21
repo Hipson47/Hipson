@@ -2244,6 +2244,10 @@ def build_parser() -> argparse.ArgumentParser:
                                      epilog=lead_quick_reference, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", action="version", version=f"hipson {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    # Verification environment: profile, check, guard, prove, code, hook, enable, disable.
+    from hipson.checks.cli import register as register_checks
+
+    register_checks(subparsers)
 
     task = subparsers.add_parser("task", help="Record lead-managed tasks, assignments, claims, and events",
                                 epilog=lead_quick_reference, formatter_class=argparse.RawDescriptionHelpFormatter)

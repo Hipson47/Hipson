@@ -1,0 +1,17 @@
+# D03: input mutation (addItem pushes onto the input cart lines)
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -71,10 +71,8 @@
+ 
+   const existingIndex = cart.lines.findIndex((line) => line.sku === sku);
+   if (existingIndex === -1) {
+-    return {
+-      lines: [...cart.lines, { sku, qty, unitPriceCents }],
+-      coupon: cart.coupon,
+-    };
++    cart.lines.push({ sku, qty, unitPriceCents });
++    return cart;
+   }
+ 
+   const existing = cart.lines[existingIndex]!;

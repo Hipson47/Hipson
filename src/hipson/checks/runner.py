@@ -1,0 +1,390 @@
+"""Execute a plan: bounded processes, parsed diagnostics, tree binding and a fingerprint cache.
+
+Tiers run in order (0 integrity, 1 static, 2 tests/contracts, 3 formal). Static checks of one tier run in
+parallel. When a tier fails, later tiers are skipped unless `keep_going` is set, because a type error
+usually explains the test failures that would follow and costs the agent less to read.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextvars import ContextVar
+from dataclasses import replace
+from pathlib import Path
+from threading import Lock
+from typing import Any
+
+from hipson.checks import gitutil, parsers
+from hipson.checks.model import (
+    REPORT_SCHEMA,
+    CheckResult,
+    CheckSpec,
+    Diagnostic,
+    Status,
+    counts,
+    overall_status,
+    render_feedback,
+)
+from hipson.checks.planner import Plan
+
+TAIL_LINES = 40
+CACHE_FILE = "last-check.json"
+
+
+class _RunningProcesses:
+    """Track parallel checks so an interruption on the calling thread can stop their subprocesses."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.children: set[subprocess.Popen[bytes]] = set()
+        self.cancelled = False
+
+    def start(self, argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        with self.lock:
+            if self.cancelled:
+                raise CancelledError()
+            child = subprocess.Popen(argv, **kwargs)
+            self.children.add(child)
+            return child
+
+    def discard(self, child: subprocess.Popen[bytes]) -> None:
+        with self.lock:
+            self.children.discard(child)
+
+    def cancel(self) -> None:
+        with self.lock:
+            self.cancelled = True
+            for child in self.children:
+                if child.returncode is None:  # a reaped child's pid may already belong to another process
+                    _kill_group(child)
+
+
+_parallel_processes: ContextVar[_RunningProcesses | None] = ContextVar("_parallel_processes", default=None)
+
+
+def _tail(text: str) -> str:
+    from hipson.redaction import redact_text
+
+    lines = text.strip().splitlines()[-TAIL_LINES:]
+    return redact_text("\n".join(line[:400] for line in lines))
+
+
+def _env(spec: CheckSpec) -> dict[str, str]:
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env["NO_COLOR"] = "1"
+    for key, value in spec.env.items():
+        if key == "PATH":
+            env["PATH"] = value + os.pathsep + env.get("PATH", "")
+        else:
+            env[key] = value
+    return env
+
+
+def run_process(argv: list[str], *, cwd: str, timeout: float, env: dict[str, str]) -> tuple[int | None, str, str]:
+    """Run without a shell in its own process group and kill the group on timeout or interruption.
+
+    Returns (exit code or None on timeout, combined output, error kind: '' | 'missing' | 'timeout').
+    """
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    processes = _parallel_processes.get()
+    start = processes.start if processes is not None else subprocess.Popen
+    try:
+        child = start(argv, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      stdin=subprocess.DEVNULL, **kwargs)
+    except FileNotFoundError:
+        return None, f"executable not found: {argv[0]}", "missing"
+    except PermissionError as exc:
+        return None, str(exc), "missing"
+    try:
+        try:
+            output, _ = child.communicate(timeout=timeout)
+            return child.returncode, output.decode("utf-8", "replace"), ""
+        except subprocess.TimeoutExpired as expired:
+            exited = child.poll()  # the tool itself may have finished while something it started holds the pipe
+            _kill_group(child)
+            text = _drain(child, expired)
+            if exited is not None:
+                return exited, text + "\n[hipson: a background process kept the output open; output may be cut]", ""
+            return None, text, "timeout"
+    except BaseException:
+        _kill_group(child)
+        child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
+        raise
+    finally:
+        if processes is not None:
+            processes.discard(child)
+
+
+def _drain(child: subprocess.Popen[bytes], expired: subprocess.TimeoutExpired) -> str:
+    """Collect what is left after a kill, without waiting forever for a grandchild that escaped the group."""
+    try:
+        output, _ = child.communicate(timeout=5)
+    except subprocess.TimeoutExpired as again:
+        output = again.output or expired.output or b""
+        if child.stdout is not None:
+            child.stdout.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    return output.decode("utf-8", "replace") if isinstance(output, bytes) else (output or "")
+
+
+def _kill_group(child: subprocess.Popen[bytes]) -> None:
+    try:
+        if sys.platform == "win32":  # the whole tree (an npx/cmd shim's node children too), then the leader
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+            child.kill()
+        else:
+            os.killpg(child.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):  # already gone; macOS reports EPERM for a group of zombies
+        pass
+
+
+def _budget_exhausted(spec: CheckSpec) -> CheckResult:
+    return CheckResult(id=spec.id, kind=spec.kind, component=spec.component, status=Status.INCONCLUSIVE,
+                       summary="time budget exhausted before this check ran")
+
+
+def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | None = None) -> CheckResult:
+    started = time.monotonic()
+    if deadline is not None and started >= deadline and not spec.unavailable and spec.internal != "skip":
+        return _budget_exhausted(spec)
+    timeout = spec.timeout if deadline is None else min(spec.timeout, deadline - started)
+    result = _execute(spec, project, plan, timeout)
+    elapsed = time.monotonic() - started
+    if (deadline is not None and spec.internal in ("integrity", "openapi-diff") and elapsed >= timeout
+            and result.status is not Status.FAILED):  # a completed failure stays a failure
+        result = CheckResult(id=spec.id, kind=spec.kind, status=Status.INCONCLUSIVE,
+                             summary=f"timed out after {timeout:g}s")
+    result.duration_ms = int(elapsed * 1000)
+    result.component = spec.component
+    if spec.internal and spec.internal != "skip" and result.status is Status.FAILED:
+        result.argv = ["hipson", "check", "--mode", "deep", "--only", spec.id]
+    if spec.note and not result.note:
+        result.note = spec.note
+    return result
+
+
+def _execute(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
+    if spec.unavailable:
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status.UNAVAILABLE, summary=spec.unavailable, fix=spec.fix)
+    if spec.internal == "skip":
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status.SKIPPED, summary="not run in this mode",
+                           note=spec.note)
+    if spec.internal == "integrity":
+        from hipson.checks import integrity
+
+        return integrity.as_result(integrity.analyze(project, plan.base))
+    if spec.internal == "openapi-diff":
+        from hipson.checks import contracts
+
+        return contracts.openapi_diff_result(spec, project, plan.base)
+    if spec.internal == "openapi-drift":
+        from hipson.checks import contracts
+
+        return contracts.openapi_drift_result(spec, project, timeout=timeout)
+    if spec.internal == "schemathesis":
+        return _schemathesis(spec, timeout)
+    return _run_spec(spec, timeout)
+
+
+def _run_spec(spec: CheckSpec, timeout: float, extra_argv: list[str] | None = None, cwd: str | None = None) -> CheckResult:
+    argv = [*spec.argv, *(extra_argv or [])]
+    code, output, error = run_process(argv, cwd=cwd or spec.cwd, timeout=timeout, env=_env(spec))
+    if error == "missing":
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status.UNAVAILABLE, summary=output, argv=spec.argv,
+                           fix=spec.fix or f"install {Path(argv[0]).name}")
+    if error == "timeout":
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status.INCONCLUSIVE,
+                           summary=f"timed out after {timeout:g}s", argv=spec.argv, tail=_tail(output))
+    if code is None:  # run_process returns None only together with an error kind handled above
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status.INCONCLUSIVE, summary="no exit status",
+                           argv=spec.argv, tail=_tail(output))
+    status, summary, diagnostics = parsers.parse(spec.parser, code, output, spec.tool or spec.parser)
+    return CheckResult(id=spec.id, kind=spec.kind, status=status, summary=summary, exit_code=code, argv=spec.argv,
+                       diagnostics=diagnostics, tail="" if status is Status.PASSED else _tail(output),
+                       fix=spec.fix if status is Status.UNAVAILABLE else "")
+
+
+SCHEMATHESIS_TEST = '''\
+import importlib
+import schemathesis
+from hypothesis import HealthCheck, settings
+
+_module, _, _attr = {app!r}.partition(":")
+app = getattr(importlib.import_module(_module), _attr.removesuffix("()"))
+app = app() if _attr.endswith("()") else app
+CONTRACT = {contract!r}
+if CONTRACT:  # contract-first: the committed document is the oracle, the app is called in-process
+    schema = schemathesis.openapi.from_path(CONTRACT)
+    schema.app = app
+else:
+    schema = schemathesis.openapi.from_asgi("/openapi.json", app)
+CHECKS = None
+if {selection!r} == "default":
+    from schemathesis.checks import not_a_server_error
+    from schemathesis.specs.openapi.checks import content_type_conformance, response_schema_conformance
+    CHECKS = [not_a_server_error, response_schema_conformance, content_type_conformance]
+
+
+@schema.parametrize()
+@settings(max_examples={examples}, deadline=None, suppress_health_check=list(HealthCheck), derandomize=True)
+def test_api_contract(case):
+    case.call_and_validate(checks=CHECKS) if CHECKS else case.call_and_validate()
+'''
+
+
+def _schemathesis(spec: CheckSpec, timeout: float) -> CheckResult:
+    """Fuzz the OpenAPI contract of an ASGI app in-process: no server, no network, no external host."""
+    app = spec.scope[0]
+    contract = spec.scope[1] if len(spec.scope) > 1 else ""
+    selection = spec.scope[2] if len(spec.scope) > 2 else "default"
+    examples = int(os.environ.get("HIPSON_SCHEMATHESIS_EXAMPLES", "50"))
+    with tempfile.TemporaryDirectory(prefix="hipson-st-") as directory:
+        test_file = Path(directory) / "test_hipson_api_contract.py"
+        test_file.write_text(SCHEMATHESIS_TEST.format(app=app, contract=contract, selection=selection,
+                                                     examples=examples), encoding="utf-8")
+        cwd = Path(spec.cwd)
+        paths = [str(cwd)] + ([str(cwd / "src")] if (cwd / "src").is_dir() else [])
+        spec.env = {**spec.env, "PYTHONPATH": os.pathsep.join(paths + [os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep)}
+        # cwd is the temporary directory so an app that creates local files (e.g. SQLite) writes there
+        result = _run_spec(spec, timeout, ["-q", "--tb=short", "-rfE", "--color=no", "-p", "no:cacheprovider",
+                                           "--rootdir", directory, str(test_file)], cwd=directory)
+        checks = "5xx, response schema, content type" if selection == "default" else "all schemathesis checks"
+        oracle = "committed contract" if contract else "served schema"
+        result.note = (f"in-process ASGI fuzzing of {app} against the {oracle} ({examples} examples per operation, "
+                       f"derandomized; checks: {checks}); stateless, so responses behind state (existing records) "
+                       "are rarely reached")
+        return result
+
+
+# ---------------------------------------------------------------------------- orchestration
+
+def _signature(plan: Plan, keep_going: bool) -> str:
+    payload = json.dumps([plan.base, keep_going, [check.public() for check in plan.checks]], sort_keys=True).encode()
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _load_cache(project: Path) -> dict[str, Any]:
+    try:
+        return json.loads((gitutil.state_dir(project) / CACHE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _run_parallel(specs: list[CheckSpec], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+    processes = _RunningProcesses()
+
+    def worker(spec: CheckSpec) -> CheckResult:
+        token = _parallel_processes.set(processes)
+        try:
+            return run_check(spec)
+        finally:
+            _parallel_processes.reset(token)
+
+    with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+        try:
+            return list(pool.map(worker, specs))
+        except BaseException:
+            processes.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)  # queued in-process checks must not start
+            raise
+
+
+def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool = False,
+             deadline: float | None = None) -> dict[str, Any]:
+    project = project.resolve()
+    started = time.monotonic()
+    is_git = gitutil.git_root(project) is not None
+    fingerprint = gitutil.fingerprint(project) if is_git else ""
+    base = gitutil.resolve_ref(project, plan.base) if is_git else None
+    execution_plan = replace(plan, base=base) if base is not None else plan
+    signature = _signature(execution_plan, keep_going)
+    if reuse and fingerprint and (deadline is None or time.monotonic() < deadline):
+        cached = _load_cache(project)
+        if cached.get("fingerprint") == fingerprint and cached.get("signature") == signature:
+            reused = [CheckResult.from_dict(item) for item in cached.get("results", [])]
+            for result in reused:
+                result.cached = True
+            return _report(plan, project, reused, fingerprint, signature, started, cached=True)
+    results: list[CheckResult] = []
+    failed_tier: int | None = None
+
+    def run_check(spec: CheckSpec) -> CheckResult:
+        if failed_tier is not None and not keep_going:
+            if deadline is not None and time.monotonic() >= deadline:
+                return _budget_exhausted(spec)
+            return CheckResult(id=spec.id, kind=spec.kind, status=Status.SKIPPED, component=spec.component,
+                               summary=f"not run: a tier {failed_tier} check failed first")
+        return execute(spec, project, execution_plan, deadline=deadline)
+
+    for tier in sorted({check.tier for check in plan.checks}):
+        specs = [check for check in plan.checks if check.tier == tier]
+        if tier <= 1 and len(specs) > 1 and (failed_tier is None or keep_going):
+            tier_results = _run_parallel(specs, run_check)
+        else:
+            tier_results = [run_check(spec) for spec in specs]
+        results.extend(tier_results)
+        if any(result.status is Status.FAILED for result in tier_results) and failed_tier is None:
+            failed_tier = tier
+    if fingerprint and gitutil.fingerprint(project) != fingerprint:
+        results.append(CheckResult(id="integrity.tree", kind="integrity", status=Status.INCONCLUSIVE,
+                                   summary="the working tree changed while checks ran; results may not match "
+                                           "the current source, run again"))
+    report = _report(plan, project, results, fingerprint, signature, started)
+    # only definite outcomes are reused: a timeout, a missing tool or a tree change must be retried next time
+    definite = report["status"] in (Status.PASSED.value, Status.FAILED.value, Status.NOT_APPLICABLE.value)
+    if fingerprint and definite and (deadline is None or time.monotonic() < deadline):
+        try:
+            (gitutil.state_dir(project) / CACHE_FILE).write_text(json.dumps(report, ensure_ascii=False),
+                                                                 encoding="utf-8")
+        except OSError:
+            pass
+    return report
+
+
+def _report(plan: Plan, project: Path, results: list[CheckResult], fingerprint: str, signature: str,
+            started: float, *, cached: bool = False) -> dict[str, Any]:
+    status = overall_status(results)
+    return {
+        "schema": REPORT_SCHEMA,
+        "project": str(project),
+        "mode": plan.mode,
+        "base": plan.base,
+        "fingerprint": fingerprint,
+        "signature": signature,
+        "changed": len(plan.changed),
+        "status": status.value,
+        "counts": counts(results),
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "cached": cached,
+        "results": [result.to_dict() for result in results],
+        "notes": plan.notes,
+        "feedback": render_feedback(results),
+    }
+
+
+def diagnostics_from(report: dict[str, Any]) -> list[Diagnostic]:
+    found = []
+    for result in report.get("results", []):
+        for item in result.get("diagnostics", []):
+            found.append(Diagnostic(**item))
+    return found

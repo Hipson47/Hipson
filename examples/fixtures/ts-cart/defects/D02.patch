@@ -1,0 +1,13 @@
+# D02: coupon can make the total negative (percent upper bound not enforced)
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -128,7 +128,7 @@
+ }
+ 
+ export function applyCoupon(cart: Cart, percent: number): Cart {
+-  if (!Number.isInteger(percent) || percent < 1 || percent > 100) {
++  if (!Number.isInteger(percent) || percent < 1) {
+     throw new CartError(
+       "INVALID_COUPON",
+       "Coupon percent must be an integer between 1 and 100.",

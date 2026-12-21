@@ -1,0 +1,12 @@
+# integer overflow in midpoint
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -52,7 +52,7 @@
+ pub mod math {
+     /// Returns the midpoint, rounded toward the lower endpoint.
+     pub fn midpoint(a: u32, b: u32) -> u32 {
+-        a.min(b) + a.abs_diff(b) / 2
++        (a + b) / 2
+     }
+ 
+     /// Returns the sum of line-item totals, or None on a mismatch or overflow.
