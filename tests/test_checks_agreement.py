@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from hipson.checks import cli, gitutil, mcp_dev
 from tests.support import each
+from tests.test_checks import _git
 from tests.test_checks_baseline import (
     FILES,
     STOCK,
@@ -45,13 +46,29 @@ def _cli(project, *flags, command=("check", "--mode", "fast")):
     return code, out.getvalue()
 
 
-def test_a_change_that_git_cannot_read_is_not_an_unchanged_tree(tmp_path):
+COMMANDS = ("check",), ("check", "--plan"), ("check", "--baseline"), ("guard",), ("prove",), ("prove", "--gaps"), (
+    "code", "impact")
+
+
+@each("index", "HEAD", "owner")
+def test_a_repository_that_git_cannot_read_is_not_an_unchanged_tree(tmp_path, damaged):
     project = _repo(tmp_path, FILES)
     _hook(project, "session-start")
     _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
-    (project / ".git/index").write_bytes(b"damaged")
-    said = "git could not read the change: "
-    for command in (("check",), ("check", "--baseline"), ("guard",), ("prove",), ("prove", "--gaps"), ("code", "impact")):
+    other = {}
+    if damaged == "owner":  # e.g. a container whose user does not own the mounted checkout
+        (tmp_path / "gitconfig").touch()
+        other = {"GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+    else:
+        (project / ".git" / damaged).write_bytes(b"damaged")
+    with patch.dict(os.environ, other):
+        _refuses(project)
+
+
+def _refuses(project):
+    said = "git could not "
+    for command in COMMANDS:
         code, text = _cli(project, command=command)
         assert code == 3 and text.startswith(f"UNAVAILABLE: {said}"), (command, code, text)
         code, text = _cli(project, "--json", command=command)
@@ -62,10 +79,22 @@ def test_a_change_that_git_cannot_read_is_not_an_unchanged_tree(tmp_path):
     for policy in ("strict", "baseline"):
         answer = _hook(project, "stop", policy=policy)
         assert "decision" not in answer and "hook error" in answer["systemMessage"] and said in answer["systemMessage"], answer
-    outside = tmp_path / "no-repository"
-    outside.mkdir()
-    with patch.object(gitutil, "git_dir", return_value=None), patch.object(gitutil, "git_root", return_value=None):
-        assert _cli(outside)[0] == 0  # nothing to compare with is not an error
+
+
+def test_without_a_repository_or_a_commit_there_is_nothing_to_compare_with(tmp_path):
+    assert gitutil.git_root(tmp_path) is None and gitutil.changed_files(tmp_path) == []
+    for command in (("check",), ("guard",), ("prove",), ("prove", "--gaps")):
+        assert _cli(tmp_path, command=command)[0] == 0, command
+    _git(tmp_path, "init", "-q")
+    for command in (("guard",), ("prove",), ("prove", "--gaps")):
+        assert _cli(tmp_path, command=command)[0] == 0, command
+
+
+def test_a_named_base_that_does_not_exist_is_not_a_pass(tmp_path):
+    project = _repo(tmp_path, FILES)
+    for command in (("check", "--only", "integrity.guard"), ("guard",), ("prove",), ("prove", "--gaps")):
+        code, text = _cli(project, "--base", "origin/main", command=command)
+        assert code == 3 and "unknown base revision origin/main; in a shallow clone, fetch it first" in text, (command, code, text)
 
 
 @each(*CASES)

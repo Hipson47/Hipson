@@ -16,6 +16,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from hipson.checks import gitutil
+
 MAX_FILES = 60_000
 MAX_GREP_FILES = 400
 MAX_GREP_BYTES = 256 * 1024
@@ -82,6 +84,7 @@ class Profile:
 
 def list_files(project: Path) -> tuple[list[str], bool, bool]:
     """Tracked plus untracked-not-ignored files (POSIX relative paths), whether git was used, and truncation."""
+    said = ""
     try:
         completed = subprocess.run(
             ["git", "-C", str(project), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -92,8 +95,11 @@ def list_files(project: Path) -> tuple[list[str], bool, bool]:
             names = [name for name in names if not set(PurePosixPath(name).parts) & SKIP_DIRS]
             existing = [name for name in names if (project / name).is_file()]
             return existing[:MAX_FILES], True, len(existing) > MAX_FILES
-    except (OSError, subprocess.SubprocessError):
-        pass
+        said = completed.stderr.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        said = f"{type(exc).__name__}: {exc}"
+    if gitutil.git_root(project) is not None:
+        raise gitutil.GitError(f"git could not list the files of the repository: {said[:300]}")
     found: list[str] = []
     for root, dirs, files in os.walk(project):
         dirs[:] = sorted(name for name in dirs if name not in SKIP_DIRS and not name.startswith("."))

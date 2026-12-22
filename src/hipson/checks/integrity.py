@@ -392,7 +392,7 @@ def analyze(project: Path, base: str = "HEAD") -> IntegrityReport:
     if not gitutil.git_root(project):
         return IntegrityReport(base=base, findings=[], files=0, allowances=[], error="not a git repository")
     if not gitutil.resolve_ref(project, base):
-        return IntegrityReport(base=base, findings=[], files=0, allowances=[], error=f"unknown base revision {base}")
+        return IntegrityReport(base=base, findings=[], files=0, allowances=[], error=gitutil.unknown_base(base))
     changes = parse_diff(gitutil.diff_text(project, base, context=0))
     for change in changes:
         _attach_code_view(project, change)
@@ -557,7 +557,10 @@ def _check_file(project: Path, base: str, change: FileChange, tests: _PythonTest
 
 def as_result(report: IntegrityReport) -> CheckResult:
     if report.error:
-        return CheckResult(id="integrity.guard", kind="integrity", status=Status.NOT_APPLICABLE, summary=report.error)
+        # A repository without a commit has nothing to compare with. A base that somebody named must exist.
+        missing = report.error == gitutil.unknown_base(report.base) and report.base != "HEAD"
+        return CheckResult(id="integrity.guard", kind="integrity", summary=report.error,
+                           status=Status.INCONCLUSIVE if missing else Status.NOT_APPLICABLE)
     diagnostics = [
         Diagnostic(tool="integrity", path=item.path, line=item.line or 0, code=item.rule,
                    severity="info" if item.acknowledged else item.severity,

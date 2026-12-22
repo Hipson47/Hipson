@@ -35,8 +35,8 @@ def _emit(data: Any, as_json: bool, text: str) -> None:
         print(text)
 
 
-def _reads_the_change(command: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
-    """A change that git cannot read is "unavailable", never "nothing changed" and not a failed check either."""
+def _needs_git(command: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """A repository that git cannot read is "unavailable": neither "nothing changed" nor a failed check."""
     @functools.wraps(command)
     def run(args: argparse.Namespace) -> int:
         try:
@@ -62,6 +62,7 @@ def build_check_plan(project: Path, mode: str, base: str, only: list[str] | None
     return plan, profile
 
 
+@_needs_git
 def command_profile(args: argparse.Namespace) -> int:
     profile = profiles.detect(project_root(args.project))
     data = profile.to_dict()
@@ -78,7 +79,7 @@ def command_profile(args: argparse.Namespace) -> int:
     return 0
 
 
-@_reads_the_change
+@_needs_git
 def command_check(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     plan, _ = build_check_plan(project, args.mode, args.base, args.only, args.all)
@@ -110,7 +111,7 @@ def command_check(args: argparse.Namespace) -> int:
     return EXIT.get(report["status"], 3)
 
 
-@_reads_the_change
+@_needs_git
 def command_guard(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     report = integrity.analyze(project, args.base)
@@ -121,7 +122,7 @@ def command_guard(args: argparse.Namespace) -> int:
     return EXIT.get(result.status.value, 3)
 
 
-@_reads_the_change
+@_needs_git
 def command_prove(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     if args.gaps:
@@ -144,7 +145,7 @@ def command_prove(args: argparse.Namespace) -> int:
     return EXIT.get(report["status"], 3)
 
 
-@_reads_the_change
+@_needs_git
 def command_code(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     try:
@@ -192,6 +193,7 @@ def command_hook(args: argparse.Namespace) -> int:
                      stdin=sys.stdin, stdout=sys.stdout, policy=args.policy, surface_gaps=args.gaps)
 
 
+@_needs_git
 def command_enable(args: argparse.Namespace) -> int:
     from hipson.checks import activate
 
@@ -203,6 +205,7 @@ def command_enable(args: argparse.Namespace) -> int:
     return 0 if not result.get("errors") else 1
 
 
+@_needs_git
 def command_disable(args: argparse.Namespace) -> int:
     from hipson.checks import activate
 

@@ -221,7 +221,8 @@ def foreign_base(project: Path, base: str) -> str:
 def prove(project: Path, base: str = "HEAD", tests: list[str] | None = None, *, keep: bool = False) -> dict[str, Any]:
     project = project.resolve()
     if not gitutil.resolve_ref(project, base):
-        return _report(Status.NOT_APPLICABLE, f"unknown base revision {base}", base, [], [])
+        return _report(Status.NOT_APPLICABLE if base == "HEAD" else Status.INCONCLUSIVE, gitutil.unknown_base(base),
+                       base, [], [])
     if refused := foreign_base(project, base):
         return _report(Status.INCONCLUSIVE, refused, base, [], [])
     changed = gitutil.changed_files(project, base)

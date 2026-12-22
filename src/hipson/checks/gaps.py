@@ -500,7 +500,8 @@ def find(project: Path, base: str = "HEAD", *, budget: float = 90, limit: int = 
     started = time.monotonic()
     resolved = gitutil.resolve_ref(project, base)
     if resolved is None:
-        return _report(Status.NOT_APPLICABLE, f"unknown base revision {base}", base, [], started)
+        return _report(Status.NOT_APPLICABLE if base == "HEAD" else Status.INCONCLUSIVE, gitutil.unknown_base(base),
+                       base, [], started)
     if refused := regression.foreign_base(project, resolved):
         return _report(Status.INCONCLUSIVE, refused, base, [], started)
     changed = gitutil.changed_files(project, resolved)

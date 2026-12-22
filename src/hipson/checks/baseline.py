@@ -814,7 +814,7 @@ def compare(report: dict[str, Any], plan: Plan, project: Path, *, deadline: floa
     items: list[Item] = []
     blocker = ""
     if base is None:
-        blocker = f"unknown base revision {plan.base}"
+        blocker = gitutil.unknown_base(plan.base)
     elif not gitutil.is_ancestor(project, base):
         blocker = "the base is not an ancestor of HEAD, so its code is not replayed"
     elif any(item["id"] == "integrity.tree" for item in report["results"]):

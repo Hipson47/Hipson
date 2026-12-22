@@ -15,7 +15,7 @@ TIMEOUT = 60
 
 
 class GitError(RuntimeError):
-    """Git failed inside a repository, so the change is unknown."""
+    """Git failed inside a repository, so the change is unknown. That must never look like "nothing changed"."""
 
 
 def run_git(project: Path, *args: str, check: bool = False, timeout: int = TIMEOUT) -> subprocess.CompletedProcess[bytes]:
@@ -26,13 +26,23 @@ def run_git(project: Path, *args: str, check: bool = False, timeout: int = TIMEO
 
 
 def git_root(path: Path) -> Path | None:
+    """Root of the repository, None outside of one. A repository that git cannot open (damaged, owned by another user,
+    git not installed) is an error."""
     try:
         completed = run_git(path, "rev-parse", "--show-toplevel")
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    return Path(completed.stdout.decode("utf-8", "surrogateescape").strip())
+        if completed.returncode == 0:
+            return Path(completed.stdout.decode("utf-8", "surrogateescape").strip())
+        said = completed.stderr.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        said = f"{type(exc).__name__}: {exc}"
+    here = path.resolve()
+    if any(os.path.exists(folder / ".git") for folder in (here, *here.parents)):
+        raise GitError(f"git could not open the repository: {said[:300]}")
+    return None
+
+
+def unknown_base(base: str) -> str:
+    return f"unknown base revision {base}" + ("" if base == "HEAD" else "; in a shallow clone, fetch it first")
 
 
 def git_dir(project: Path) -> Path | None:
@@ -60,6 +70,7 @@ def write_atomic(path: Path, text: str) -> None:
 def resolve_ref(project: Path, ref: str) -> str | None:
     completed = run_git(project, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
     if completed.returncode != 0:
+        git_root(project)  # raises if the repository is the problem, not the revision
         return None
     return completed.stdout.decode().strip()
 
@@ -78,7 +89,7 @@ def _filter_overrides(project: Path) -> list[str]:
 
 
 def _output(project: Path, *args: str, errors: str = "surrogateescape") -> str:
-    """What git says about the change. If git fails inside a repository, that must not look like "nothing changed"."""
+    """What git says about the change."""
     completed = run_git(project, *args)
     if completed.returncode != 0 and git_dir(project) is not None:
         said = completed.stderr.decode("utf-8", "replace").strip()
