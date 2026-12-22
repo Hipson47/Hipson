@@ -138,6 +138,17 @@ def _schemathesis_failures(output: str) -> list[Diagnostic]:
     return found
 
 
+def _is_code_error(cause: str, conftest: Path) -> bool:
+    """Whether the project's own code keeps a conftest.py from loading, and not a missing package, service or variable."""
+    if re.match(r"(SyntaxError|IndentationError|TabError|NameError|UnboundLocalError|AttributeError)\b", cause):
+        return True
+    if match := re.match(r"ImportError: cannot import name .* from .*\((?P<path>[^()]+\.py)\)", cause):
+        return not {"site-packages", "dist-packages"} & set(Path(match.group("path")).parts) and "/lib/python" not in cause
+    if match := re.match(r"ModuleNotFoundError: No module named '(?P<top>\w+)\.", cause):
+        return any((parent / prefix / match.group("top")).is_dir() for parent in list(conftest.parents)[:4] for prefix in ("", "src"))
+    return False
+
+
 def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
     module = _missing_module(output)
     if module in ("pytest", "hypothesis", "schemathesis") and code != 0:
@@ -176,10 +187,11 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
     if code == 5:
         return Status.INCONCLUSIVE, "no tests were collected for the selection", diagnostics
     broken = re.search(r"^ImportError while loading conftest '(?P<path>[^'\n]+)'", output, re.MULTILINE)
-    if code == 4 and broken and (module is None or "." in module):  # a missing top-level package may just not be installed
-        cause = re.findall(r"^E\s+(\S.*)$", output[broken.end():], re.MULTILINE)
-        return Status.FAILED, "a conftest.py cannot be imported, so no test ran", [Diagnostic(
-            tool=tool, path=broken.group("path"), message=f"cannot be imported: {cause[-1] if cause else 'see the output'}")]
+    if code == 4 and broken:
+        cause = (re.findall(r"^E\s+(\S.*)$", output[broken.end():], re.MULTILINE) or [""])[-1]
+        if _is_code_error(cause, Path(broken.group("path"))):
+            return Status.FAILED, "a conftest.py cannot be imported, so no test ran", [Diagnostic(
+                tool=tool, path=broken.group("path"), message=f"cannot be imported: {cause}")]
     if code in (1, 2):
         if not diagnostics and locations:
             diagnostics = [Diagnostic(tool=tool, path=m.group("path"), line=int(m.group("line")), message=m.group("msg"))

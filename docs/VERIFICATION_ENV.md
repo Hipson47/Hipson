@@ -142,8 +142,9 @@ Limits:
 - Replaying costs time: see "Measured overhead". If the selected tests take longer on the base than the hook has, the
   verdict stays uncertain: one block, then allowed. `hipson check --baseline` takes the time it needs.
 - An error in the teardown of a session fixture lands on whichever test ran last. It can turn "new" into "uncertain".
-- `conftest.py` that fails to import because a top-level package is missing counts as inconclusive, not as a failure: the
-  package may just not be installed.
+- A `conftest.py` that cannot be loaded fails the check only if the project's own code is the reason (a syntax or name
+  error, a name or module missing from the project). A missing package, service or variable stays inconclusive.
+- Test runs of the baseline policy use `PYTHONHASHSEED=0` unless you set it, so that sets print in the same order.
 
 ## Behaviour that no test notices (`hipson prove --gaps`)
 

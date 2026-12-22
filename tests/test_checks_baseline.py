@@ -251,9 +251,30 @@ def test_a_conftest_that_the_change_broke_is_a_failure(tmp_path):
     answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "def total", "def amount"))
     assert answer.get("decision") == "block" and "conftest.py" in answer["reason"], answer
     assert "cannot import name 'total'" in answer["reason"], answer
-    missing = "ImportError while loading conftest '/x/conftest.py'.\nE   ModuleNotFoundError: No module named '{}'\n"
-    assert parsers.pytest(4, missing.format("requests"))[0] is Status.INCONCLUSIVE  # perhaps not installed
-    assert parsers.pytest(4, missing.format("shop.gone"))[0] is Status.FAILED
+    text = f"ImportError while loading conftest '{project / 'tests' / 'conftest.py'}'.\nE   {{}}\n"
+    for cause in ("ModuleNotFoundError: No module named 'shop.gone'", "NameError: name 'x' is not defined",
+                  "SyntaxError: invalid syntax", "ImportError: cannot import name 'a' from 'shop.b' (/x/shop/b.py)"):
+        assert parsers.pytest(4, text.format(cause))[0] is Status.FAILED, cause
+    for cause in ("ModuleNotFoundError: No module named 'requests'", "ModuleNotFoundError: No module named 'google.cloud'",
+                  "KeyError: 'DATABASE_URL'", "ConnectionRefusedError: not running", "OSError: libx.so.1: cannot open",
+                  "ImportError: cannot import name 'a' from 'b' (/x/lib/python3.12/site-packages/b.py)"):
+        assert parsers.pytest(4, text.format(cause))[0] is Status.INCONCLUSIVE, cause  # the environment, perhaps
+
+
+@_project_python
+def test_an_old_failure_with_a_value_that_varies_is_raised_once(tmp_path):
+    names = "{" + ", ".join(repr(name * 5) for name in "abcdefghij") + "}"
+    project = _repo(tmp_path, {**FILES, "tests/test_stock.py": "\n", "tests/test_pricing.py": (
+        f"import shop.pricing\n\n\ndef test_set():\n    assert {names} == set()\n")})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty * price", "qty * price  # 1"))
+    assert "decision" not in answer and "already on the base" in answer["systemMessage"], answer
+    (project / "tests" / "test_pricing.py").write_text(
+        "import time\n\nimport shop.pricing\n\n\ndef test_time():\n    assert time.time_ns() == 0\n", encoding="utf-8")
+    _commit(project)
+    assert _first_stop(project, lambda: _edit(project, "shop/pricing.py", "# 1", "# 2")).get("decision") == "block"
+    for number in range(3, 6):
+        _edit(project, "shop/pricing.py", f"# {number - 1}", f"# {number}")
+        assert "decision" not in _hook(project, "stop")
 
 
 @_project_python

@@ -264,6 +264,7 @@ def prepare(plan: Plan) -> Plan:
             env["PYTHONPATH"] = os.pathsep.join(filter(None, [env["PYTHONPATH"], str(regression.PROBE_DIR)]))
             env["PYTEST_PLUGINS"] = ",".join(filter(None, [env["PYTEST_PLUGINS"], regression.PROBE]))
             env["PYTEST_ADDOPTS"] = f"{env['PYTEST_ADDOPTS']} {ALL_TESTS}".strip()
+            env["PYTHONHASHSEED"] = env.get("PYTHONHASHSEED") or os.environ.get("PYTHONHASHSEED") or "0"  # sets print alike
             spec = replace(spec, env=env)
         checks.append(spec)
     return replace(plan, checks=checks)
@@ -466,6 +467,9 @@ def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[st
     return verdicts
 
 
+UNSTABLE = "unstable on the base"
+
+
 def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
     if now is None:
         return UNCERTAIN, "the test did not run when selected alone"
@@ -493,7 +497,7 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return UNCERTAIN, ("on the base it fails alone but passes together with the other tests; now it fails there too, so "
                            "this change may have broken what it relies on (or it is flaky)")
     if replace(before[1], said="") != replace(first, said=""):
-        return UNCERTAIN, "unstable on the base: alone and together with the other tests it gave different results"
+        return UNCERTAIN, f"{UNSTABLE}: alone and together with the other tests it gave different results"
     if (first.status, first.digest) != (now.status, now.digest):
         return CHANGED, "also fails on the base, but with a different failure"
     return INHERITED, "the same failure exists on the base (reproduced alone and with the other tests)"
@@ -608,6 +612,8 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
         found_item = item(node, verdict, why, now.evidence if now else "", before[0].evidence if before else "")
         if verdict == UNCERTAIN:  # what the full run said can be the part that is new
             found_item.digest = _digest(found_item.digest + _failure_digest(result, node))
+            if why.startswith(UNSTABLE):  # a time or a random value in the message is not another failure
+                found_item.digest = _digest(re.sub(r"[0-9a-fA-F]{8,}|\d+", "#", now.evidence if now else ""))
         items.append(replace(found_item, timing=slow))
     return items
 
