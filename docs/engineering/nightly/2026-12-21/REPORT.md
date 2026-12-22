@@ -1,10 +1,11 @@
 # Nightly report 2026-12-21/22: make verification earn its cost
 
-Status on 2026-12-22: the source was reviewed and measured at `dba4cfb`. Later commits change tests, CI time limits, documents
-and one platform condition for the type checker, which changes nothing at run time.
-Full suite on WSL: 1,399 passed, 0 failed, 0 skipped. Tests of the checks on native Windows: 171 passed, 5 skipped.
-GitHub CI: still running when this was written, see section 5; the state of every commit is on
-[PR #10](https://github.com/Hipson47/Hipson/pull/10).
+Status on 2026-12-22: all measurements were made at `dba4cfb` or earlier (each table names its commit). The final source is
+`3c08cc0`. It adds fixes for repositories that git cannot read (section 5) and does not change what the hook does in a
+healthy repository. Full suite on WSL at `3c08cc0`: 1,404 passed, 0 failed, 0 skipped. Tests of the checks on native Windows: 175 passed, 5 skipped, 0 failed.
+GitHub CI: the runs of the final commit had not finished when this was written; their state is on
+[PR #10](https://github.com/Hipson47/Hipson/pull/10). The last commit with finished jobs, `e5385e8`, was green on Linux (with
+the mutation steps) and red on Windows, for reasons that are fixed since (section 5).
 
 ## Podsumowanie dla właściciela (PL)
 
@@ -35,7 +36,8 @@ Jeśli nowa awaria wypisuje dokładnie to samo co stara, narzędzie jej nie odr�
 
 **4. Co włączyłbym jutro?**
 - `hipson enable --client claude --stop-policy baseline` w projekcie, który ma stare czerwone testy.
-- `hipson check`, `hipson guard` i `hipson prove` ręcznie albo w CI.
+- `hipson check`, `hipson guard` i `hipson prove` ręcznie albo w CI. W CI potrzebny jest pełny klon (`fetch-depth: 0`): do
+  tej nocy `guard` i `prove` w płytkim klonie niczego nie sprawdzały, a kończyły się sukcesem. Teraz zgłaszają to jako błąd.
 - Nie włączałbym `--surface-gaps`. Pytał przy każdej takiej zmianie, także czystej. Do tego w 11 z 18 sesji agent w ostatniej
   wiadomości odpowiadał już tylko hookowi i nie powtarzał, że zmiana kolegi coś psuła. To ostatnie
   poprawiłem (teraz 9 z 9 mówi to jasno), ale pytanie nadal niczego nie wykryło.
@@ -309,7 +311,10 @@ worked around.
 | 4, third recheck | `ee2f3b6` | those were fixed; 1 more narrow hole (other shortened messages) and 3 minor; fixed in `228d943`, except one that needs more than 2 GB of test memory |
 | 5, last fixes only, new reviewer | `ee2f3b6..5fe0415` | 2 serious: a contract split over files was reported as passed although nothing was compared; a shortened message inside an exception group hid a new failure. 2 minor. Fixed in `93570ed` |
 | 5, recheck | `93570ed` | nothing serious left; 1 narrow false pass, 1 narrow hidden failure, 2 cases of noise. Fixed in `dba4cfb`, except one case of noise: `...` in a source line of an exception group's traceback makes an unchanged failure uncertain |
-| 5, last recheck | `93570ed..e5385e8` | nothing serious left; both reproductions are fixed. The reviewer did not run the Windows paths or judge the CI limits |
+| 5, second recheck | `93570ed..e5385e8` | nothing serious left; both reproductions are fixed. The reviewer did not run the Windows paths or judge the CI limits |
+| 6, repositories that git cannot read | `401d2eb..004693f` | the fix was right but too narrow: a repository that git cannot open at all still passed. Fixed in `f658612` |
+| 6, recheck | `004693f..f658612` | `hipson disable` was refused in a damaged repository, an empty `.git` folder above blocked a plain project, two rarer passes left. Fixed in `3c08cc0` |
+| 6, last recheck | `f658612..3c08cc0` | nothing serious left; two rare leftovers of `hipson disable`, listed in section 7 |
 
 Every fixed finding has a regression test that fails on the previous commit, with three exceptions that nobody could
 reproduce through the whole path: "flaky counted as slow" (round 1), the cut of long messages of failing inputs
@@ -319,17 +324,33 @@ reproduce through the whole path: "flaky counted as slow" (round 1), the cut of 
 return at the end of a line kept Hipson from reading the test names in pytest's list. `3c302ac` removed the cause. The two
 tests that showed it pass on native Windows with the final code, and fail again when only that one line is taken out.
 
-**CI was red on every earlier commit of this branch, and I noticed that only at the end of the night.** Besides that defect:
+**A false pass that was already in #9.** While looking for the open Windows cause I saw that a failing `git diff` was read as
+"nothing changed". The reviewer then found the wider case. Before the three
+commits of round 6, `check`, `guard` and `prove` ended with exit code 0, and the hook said nothing, when
+
+- the index, `HEAD` or the configuration of the repository was damaged, or the commit of `HEAD` was missing;
+- the checkout belonged to another user ("dubious ownership", common in containers);
+- only for `guard` and `prove`: the base did not exist, for example `--base origin/main` in the shallow clone that
+  `actions/checkout` makes of a pull request by default.
+
+All of these now end with exit code 3 and a message, `hipson disable` still works then, and a repository without a commit
+is still fine. For CI this matters more than anything else found in the last hours.
+
+**CI was red on every earlier commit of this branch, and I noticed that only at the end of the night.** Besides the CRLF defect:
 
 - Two tests were wrong on Windows (a path in generated source code, `.EXE` against `.exe`). Fixed in `e5385e8`.
 - The memory limit of a trial (`6a9ab04`) did not pass mypy on Windows, so CI skipped one of its two test steps there.
-- The mutation step ran into its limit of 20 minutes. Mutants and score are the same as before this night, but the
-  runners handled 7.9 instead of 12.7 mutants per second. I did not find a cause in the code. The limits of both mutation
-  steps are now 35 minutes; the thresholds are unchanged.
-- One test still fails on the Windows runner: a base revision that contains an absolute symbolic link. On a local Windows with
-  the same commit content the answer is right (uncertain, blocks once). The cause is open; the test now prints it.
+- The mutation step ran into its limit of 20 minutes. Mutants and score are the same as before this night, but one
+  runner handled 7.9 instead of 12.7 mutants per second. The same work took 12.8 minutes on `e5385e8` and
+  16.2 on `dba4cfb`, so it is the runner. The limits of both mutation steps are now 35 minutes; the thresholds are unchanged.
+- A test with a broken absolute symbolic link in the project failed on the Windows runner. There pytest itself stops with a
+  usage error (exit code 4), and Hipson says "verification inconclusive" and allows the stop. Nothing is reported as
+  passed, but the test expected another answer. It now checks that plain pytest stops in the same way; whether it does is
+  decided by the CI run of the final commit.
+- One job of `e5385e8` on macOS failed in `test_native_runner_live_heartbeat_progress_and_exit_journal`. The other job of the same
+  commit passed. The test depends on timing and belongs to the task runner, which this branch does not touch.
 
-Eight of the last ten passes in the table found a way to hide a new failure or an unchecked contract, each time a narrower
+In rounds 3 to 5, eight of ten passes found a way to hide a new failure or an unchecked contract, each time a narrower
 one. I read that as: the known ways are closed, and there are probably rarer ones left. It is one more reason to keep the
 policy opt-in.
 
@@ -340,16 +361,16 @@ JSON came from a script. BLOCKED: needs something this night was not allowed to 
 
 | Capability | WSL / Linux | native Windows |
 |---|---|---|
-| `check --baseline`, `prove --gaps`, `prove --gap` | WORKING | WORKING (`demo.py`, 12 of 12 answers; 171 tests of the checks pass, 5 are skipped, none fails) |
+| `check --baseline`, `prove --gaps`, `prove --gap` | WORKING | WORKING (`demo.py`, 12 of 12 answers; 175 tests of the checks pass, 5 are skipped, none fails) |
 | Claude Code Stop hook, default policy | WORKING, real sessions | SIMULATED (also in a path with spaces and Polish letters) |
 | Claude Code Stop hook, baseline policy and gaps | WORKING, real sessions | SIMULATED; the real host is BLOCKED (no permission to start it) |
 | Codex hooks | UNVERIFIED: installed, they need the owner's `/hooks` trust | UNVERIFIED |
 | Codex or Claude using the CLI and the `dev` MCP profile from the development checkout | WORKING for the MCP server and the CLI | SIMULATED |
-| CLI, MCP and hook give the same answer | WORKING (`tests/test_checks_agreement.py`) | runs in CI |
+| CLI, MCP and hook give the same answer | WORKING (`tests/test_checks_agreement.py`) | WORKING (the same tests) |
 | Install, enable, disable, enable again in a throwaway project | WORKING | WORKING for the files; SIMULATED for the host |
 | Baseline comparison for test runners other than pytest | PARTIAL: such failures are "uncertain", they block once | same |
 | Gap analysis for languages other than Python | not built | not built |
-| Guard on Python assertions | WORKING; PARTIAL for changed helpers and narrower Hypothesis strategies | runs in CI |
+| Guard on Python assertions | WORKING; PARTIAL for changed helpers and narrower Hypothesis strategies | the same (tests) |
 | Mixed Python/TypeScript selection | PARTIAL: a contract file selects its consumers, a change of the producer alone does not | same |
 | xdist projects | UNVERIFIED | UNVERIFIED |
 
@@ -363,6 +384,8 @@ JSON came from a script. BLOCKED: needs something this night was not allowed to 
   wrong idea whose code is tested (the trap of H1, section 4.3).
 - A property test that exceeds Hypothesis' time limit on a busy machine makes `check` fail or "inconclusive". The message
   does not say that only time was the problem; `check --baseline` does.
+- `hipson disable` leaves the skill file behind in a linked worktree whose repository is damaged, and fails when git is not
+  installed. In an ordinary damaged repository it works.
 - No hook notices that an agent changed nothing and still reports success.
 - Hipson in a directory that is not a repository, below a home directory that is one, takes the home directory as root.
 - `--full-trace` in the pytest options makes an unchanged red test look different, so it blocks once.
