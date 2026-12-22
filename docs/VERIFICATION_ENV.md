@@ -170,8 +170,14 @@ hipson prove --gap g47028e tests/test_prices.py      # does this test notice the
 `hipson enable --surface-gaps` lets the Stop hook ask about such pieces, at most once per session. Python with pytest
 only. Comments, docstrings, annotations, imports, log calls and renamed local variables are ignored. A piece the rest
 of the change depends on cannot be judged alone and is counted as such. At most 16 pieces are tried per run (12 in the
-hook). If there are more, the result is `inconclusive` and says how many were not tried. The tool does not know the requirements: it
-finds the unverified line, a person or an agent has to say what should be true.
+hook). If there are more, the result is `inconclusive` and says how many were not tried. The tool does not know the
+requirements: it finds the unverified line, a person or an agent has to say what should be true.
+
+Without the line that ends a loop the tests may never finish. A trial that takes at least ten seconds and five times as
+long as in an unchanged copy is stopped and counts as noticed. On Linux it is also limited to 4 GB of data.
+
+A restructuring that no test covers in detail raises several questions at once, most of them about code that does the
+same as before. Expect that when you turn the hook on for such work, or run `prove --gaps` yourself when you want it.
 
 Standard and deep mode also run `python.schemathesis-rejects` when a contract is committed. It reports operations that
 accept input the contract forbids, if the base rejected it.

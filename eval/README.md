@@ -15,6 +15,7 @@ are used only to score runs. Agents under test never see them.
 | `2026-12-21/demo.py` | a 20-second tour of baseline attribution and gap analysis on throwaway projects, no model |
 | `2026-12-21/run_group.py` | one complete A/B/C group on a held-out task, three agents side by side |
 | `2026-12-21/native_stop.py`, `CLAUDE.arms-BC.md` | the strong native setup of arm B, and the instructions arms B and C share |
+| `2026-12-21/seeded_refactors.py` | builds four refactoring tasks for `run_group.py`, three with one silent regression each. Exploratory: written by the author of the tool |
 | `2026-12-21/summarize.py` | tables from the records of `run_group.py` |
 | `2026-12-21/bench_hook.py` | matched latency runs of the Stop hook, two versions on the same tree |
 
