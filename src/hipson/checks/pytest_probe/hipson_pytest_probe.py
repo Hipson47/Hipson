@@ -28,8 +28,9 @@ import pytest
 
 NAME = "hipson_pytest_probe"
 LIMIT = 2000
+ALL_TESTS = "--maxfail=0 --continue-on-collection-errors"  # what baseline.prepare adds
 OUT, FOREIGN, TREE, COLLECT = (os.environ.pop(f"HIPSON_PROBE_{name}", "") for name in ("OUT", "FOREIGN", "TREE", "COLLECT"))
-for _name, _ours in (("PYTEST_PLUGINS", NAME), ("PYTEST_ADDOPTS", "--maxfail=0")):  # not for pytest runs inside tests
+for _name, _ours in (("PYTEST_PLUGINS", NAME), ("PYTEST_ADDOPTS", ALL_TESTS)):  # not for pytest runs inside tests
     _rest = os.environ.pop(_name, "").removesuffix(_ours).rstrip(", ")
     if _rest:
         os.environ[_name] = _rest
@@ -58,6 +59,8 @@ def pytest_sessionfinish(session: Any) -> Any:
     if stopped := session.shouldfail or session.shouldstop:
         reasons.append(f"stopped before every selected test ran ({stopped})")
     before = session.exitstatus
+    if int(before) in (2, 3) and not reasons:  # Ctrl+C, pytest.exit(), an internal error
+        reasons.append("interrupted before every selected test ran")
     session.exitstatus = pytest.ExitCode.OK  # a hook that sets it to 1 is invisible while a test already did
     yield
     if int(session.exitstatus) != 0:

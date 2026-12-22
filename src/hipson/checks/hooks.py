@@ -250,7 +250,7 @@ def _stop_compared(project: Path, plan: Any, report: dict[str, Any], comparison:
     blocks = int(state.get("blocks", 0)) + 1
     if (mine or (unsure and unsure_id not in raised)) and blocks <= MAX_BLOCKS:
         state["blocks"] = blocks
-        if unsure:
+        if unsure and not any(item.get("unlisted") for item in unsure_items):
             raised.append(unsure_id)
         _save(session_file, state)
         lead = (f"Hipson: {mine} failure(s) appeared with this change (attempt {blocks}/{MAX_BLOCKS}). Fix them, or tell the "

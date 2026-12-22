@@ -12,6 +12,8 @@ import time
 from unittest import SkipTest
 from unittest.mock import patch
 
+import pytest
+
 from hipson.checks import baseline, cli, gitutil, hooks, parsers, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status
 from tests.support import each
@@ -118,6 +120,101 @@ def test_changed_tests_and_configuration_are_uncertain(tmp_path):
     (project / "tests" / "conftest.py").write_text("", encoding="utf-8")
     compared, verdicts = _compare(project)
     assert verdicts == {"test_reserve": "uncertain"} and "conftest.py changed" in compared["items"][0]["reason"]
+
+
+def _first_stop(project, change):
+    """What the agent hears at its first stop after `change`, with a session that began on a clean tree."""
+    _hook(project, "session-start")
+    change()
+    return _hook(project, "stop") or {}
+
+
+@_project_python
+def test_a_file_that_never_could_be_imported_does_not_hide_the_other_tests(tmp_path):
+    project = _repo(tmp_path, {**FILES, "tests/test_a_broken.py": "import shop.pricing\nraise RuntimeError('config missing')\n",
+                               "tests/test_stock.py": "\n"})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty * price", "qty + price"))
+    assert answer.get("decision") == "block", answer
+    assert re.search(r"NEW since.*test_total.*ALREADY FAILING.*test_a_broken", answer["reason"], re.DOTALL), answer
+
+
+@_project_python
+def test_a_file_that_the_change_made_unimportable_is_new(tmp_path):
+    project = _shop(tmp_path)
+
+    def change():
+        _edit(project, "shop/pricing.py", "def total", "def amount")
+        _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
+
+    answer = _first_stop(project, change)
+    assert answer.get("decision") == "block", answer
+    fresh = answer["reason"].partition("ALREADY FAILING")[0]
+    assert "tests/test_pricing.py" in fresh and "test_label" in fresh and "UNCERTAIN" not in fresh, answer
+    _edit(project, "shop/pricing.py", "def amount", "def total")
+    answer = _hook(project, "stop")
+    assert answer["decision"] == "block" and "test_label" in answer["reason"] and "test_pricing" not in answer["reason"], answer
+
+
+REGISTRY = "ITEMS = {}\n\n\ndef setup():\n    ITEMS['a'] = 1\n\n\ndef get():\n    return ITEMS['a']\n"
+PREPARED = {
+    "tests/test_a.py": "from shop.registry import setup\n\n\ndef test_1():\n    assert setup() is None\n",
+    "tests/test_b.py": "from shop.registry import get\n\n\ndef test_2():\n    assert get() == 1\n",
+}
+
+
+@_project_python
+def test_what_an_earlier_test_prepared_is_not_an_old_failure(tmp_path):
+    project = _repo(tmp_path, {**FILES, **PREPARED, "tests/test_stock.py": "\n", "shop/registry.py": REGISTRY})
+    answer = _first_stop(project, lambda: _edit(project, "shop/registry.py", "    ITEMS['a'] = 1", "    pass"))
+    assert answer.get("decision") == "block" and "passes together with the other tests" in answer["reason"], answer
+
+
+@_project_python
+def test_many_failures_do_not_make_room_for_more(tmp_path):
+    cases = "import pytest\nfrom shop.pricing import total\n\n\n@pytest.mark.parametrize('n', range(60))\ndef test_n(n):\n" \
+            "    assert total(n, 1) == n\n"
+    project = _repo(tmp_path, {**FILES, "tests/test_stock.py": "from shop.stock import label\n\n\ndef test_label():\n"
+                                                              "    assert label('a') == 'A'\n", "tests/test_many.py": cases})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty * price", "qty * price + 1"))
+    assert answer.get("decision") == "block", answer
+    assert "decision" not in _hook(project, "stop")  # the same failures, already shown
+    _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
+    assert _hook(project, "stop").get("decision") == "block"
+
+
+SUBTESTS = """import unittest
+
+from shop.pricing import total
+
+
+class TestTotal(unittest.TestCase):
+    def test_all(self):
+        for n in range(4):
+            with self.subTest("case", n=n):
+                self.assertTrue(total(n, 1) == n)
+"""
+
+
+@_project_python
+def test_another_failing_subtest_is_not_the_old_one(tmp_path):
+    old = "def total(qty, price):\n    return qty * price if qty != 1 else 0\n"
+    project = _repo(tmp_path, {**FILES, "tests/test_stock.py": "\n", "tests/test_pricing.py": SUBTESTS, "shop/pricing.py": old})
+    if int(pytest.__version__.split(".")[0]) < 9:
+        raise SkipTest("pytest does not report subtests")
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty != 1", "qty not in (1,)"))
+    assert "decision" not in answer and "already on the base" in answer["systemMessage"], answer
+    _edit(project, "shop/pricing.py", "qty not in (1,)", "qty != 2")
+    answer = _hook(project, "stop")
+    assert answer.get("decision") == "block" and "n=2" in answer["reason"], answer
+
+
+@_project_python
+def test_an_interrupted_run_is_not_an_old_failure(tmp_path):
+    stop = "import pytest\n\nimport shop.pricing\n\n\ndef test_z():\n    pytest.exit('no database')\n"
+    project = _repo(tmp_path, {**FILES, "tests/test_a.py": "import shop.pricing\n\n\ndef test_old():\n    assert 0\n",
+                               "tests/test_b.py": stop, "tests/test_stock.py": "\n"})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty * price", "qty + price"))
+    assert answer.get("decision") == "block" and "interrupted" in answer["reason"], answer
 
 
 @_project_python

@@ -36,6 +36,9 @@ def generic(code: int, output: str, tool: str) -> ParseResult:
 
 _PYTEST_SUMMARY = re.compile(r"^=*\s*(?P<body>\d+ \w+(?: \w+)?(?:, \d+ \w+(?: \w+)?)*)\s+in [\d.]+s", re.MULTILINE)
 _PYTEST_SHORT = re.compile(r"^(FAILED|ERROR) (?P<node>\S+?(?:\[[^\]\n]*\])?)(?: - (?P<msg>.*))?$", re.MULTILINE)
+_PYTEST_SUBTEST = re.compile(  # pytest 9 and the pytest-subtests plugin, which prints the label first
+    r"^(?P<before>[\[(][^\n]{0,300}[\])] )?SUBFAIL(?:ED)?(?P<after>[\[(][^\n]{0,300}?[\])])? "
+    r"(?P<node>[^\s:]+\.py::\S+?(?:\[[^\]\n]*\])?)(?: - (?P<msg>.*))?$", re.MULTILINE)
 _SOME_PASSED = re.compile(r"\b[1-9]\d* (?:\w+ )?passed\b")
 _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)$", re.MULTILINE)
 
@@ -44,6 +47,12 @@ _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)
 _HYPOTHESIS_EXAMPLE = re.compile(
     r"^(?P<margin>E?[ \t|]*)(?:Falsifying (?:explicit )?example|Failing test case): "
     r"(?P<example>[^\n]*\(\n(?:.{0,4000}?\n)?(?P=margin)\)|[^\n(]*\([^\n]*\))", re.DOTALL | re.MULTILINE)
+
+
+def failed_subtests(output: str) -> list[tuple[str, str, str]]:
+    """(node, label, message) of every failed subtest in pytest's summary."""
+    return [(match.group("node"), " ".join(filter(None, (match.group("before"), match.group("after")))).strip(),
+             (match.group("msg") or "").strip()) for match in _PYTEST_SUBTEST.finditer(output)]
 
 
 def hypothesis_examples(output: str) -> list[str]:
@@ -97,6 +106,10 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
                 line = int(location.group("line"))
         diagnostics.append(Diagnostic(tool=tool, path=path, line=line, node=node,
                                       message=f"{match.group(1).lower()} {name or node}" + (f": {message}" if message else "")))
+    for node, label, message in failed_subtests(output):
+        path, _, name = node.partition("::")
+        diagnostics.append(Diagnostic(tool=tool, path=path, node=node, message=(
+            f"failed {name} [subtest {label}]" + (f": {message}" if message else ""))))
     for example in hypothesis_examples(output):
         diagnostics.append(Diagnostic(tool="hypothesis", severity="error",
                                       message=f"counterexample (shrunk): {example[:400]}"))
