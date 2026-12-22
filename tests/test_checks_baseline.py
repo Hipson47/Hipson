@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
-from hipson.checks import baseline, cli, gitutil, hooks, parsers, runner, toolchain
+from hipson.checks import baseline, cli, gitutil, hooks, parsers, regression, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status
 from tests.support import each
 from tests.test_checks import _commit, _git, _repo
@@ -595,7 +595,7 @@ def test_text_printed_by_a_test_never_becomes_a_pytest_option(tmp_path):
     victim = tmp_path / "victim.txt"
     victim.write_text("keep", encoding="utf-8")
     noisy = ("from shop.stock import label\n\n\ndef test_noisy():\n"
-             f"    print('FAILED --junitxml={victim}')\n    print('FAILED ../outside.py::test_x')\n"
+             f"    print('FAILED --junitxml={victim.as_posix()}')\n    print('FAILED ../outside.py::test_x')\n"
              "    assert label('a') == 'b'\n")
     project = _shop(tmp_path, **{"tests/test_noisy.py": noisy})
     _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
@@ -821,6 +821,16 @@ def test_a_comparison_that_breaks_never_allows_the_stop(tmp_path):
 
 
 @_project_python
+def test_an_error_while_the_base_is_copied_is_uncertain_and_blocks(tmp_path):
+    project = _repo(tmp_path, FILES)
+    _hook(project, "session-start")
+    _tidy(project)
+    with patch.object(regression, "extract_base", side_effect=RuntimeError("disk full")):
+        answer = _hook(project, "stop")
+    assert answer.get("decision") == "block" and "could not be replayed" in answer["reason"], answer
+
+
+@_project_python
 def test_a_base_that_cannot_be_copied_is_uncertain_and_blocks(tmp_path):
     project = _repo(tmp_path, FILES)
     try:
@@ -831,7 +841,8 @@ def test_a_base_that_cannot_be_copied_is_uncertain_and_blocks(tmp_path):
     _hook(project, "session-start")
     _tidy(project)
     answer = _hook(project, "stop")
-    assert answer["decision"] == "block" and "could not be replayed" in answer["reason"]
+    links = gitutil.run_git(project, "ls-files", "-s", "data").stdout
+    assert answer.get("decision") == "block" and "could not be replayed" in answer["reason"], (links, answer)
 
 
 @_project_python

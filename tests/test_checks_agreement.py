@@ -216,7 +216,7 @@ def test_structural_search_finds_the_tool_installed_beside_hipson(tmp_path):
         (tmp_path / name).write_text("", encoding="utf-8")
         (tmp_path / name).chmod(0o755)
     with patch.object(toolchain, "find_executable", lambda *args: None), patch.object(sys, "executable", str(tmp_path / "python")):
-        assert codeintel.ast_grep(tmp_path) == str(tmp_path / names[0])
+        assert os.path.normcase(codeintel.ast_grep(tmp_path)) == os.path.normcase(tmp_path / names[0])  # Windows: .EXE
         (tmp_path / names[0]).unlink()
         try:
             codeintel.ast_grep(tmp_path)
