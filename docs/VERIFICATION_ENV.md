@@ -292,15 +292,19 @@ Nothing below is required. A missing tool shows up as `unavailable` with an inst
 
 ## Measured overhead
 
-These numbers were measured locally on WSL Ubuntu (Hipson on Python 3.13, fixtures on 3.12) on 2026-12-20/21. They are not benchmarks from other machines.
+These numbers were measured locally on WSL Ubuntu (Hipson on Python 3.13, fixtures on 3.12) on 2026-12-20/22. They are not benchmarks from other machines.
 
 | What | Time |
 |---|---|
 | `hipson profile` on Hipson (402 files) | ~21 ms |
 | plan construction on Hipson | ~38 ms (`check --plan` 0.19 s wall incl. interpreter start) |
 | Stop hook, no change since session start | 0.17 s, silent |
-| Stop hook, defect in the Python fixture (fast mode) | 5.9–7.4 s, blocks with the failure |
-| Stop hook, repeated on the same tree | 0.2–0.3 s (cached result) |
+| Session start hook (2026-12-22) | 0.07 s |
+| Stop hook, first stop after a change, green Python fixture (2026-12-22, median of 4) | 3.8 s; 6.9 s before 2026-12-21 |
+| the same with `--stop-policy baseline` | 3.9 s |
+| the same with `--surface-gaps` as well | 10.2 s, asks once |
+| Stop hook, first stop, suite already red on the base (2026-12-22, median of 4) | 7.3 s `strict`, 12.1 s `baseline`, 18.4 s with `--surface-gaps` |
+| Stop hook, repeated on the same tree (2026-12-22) | 0.11 s (cached result) |
 | Stop hook inside a real Claude Code session on the Python fixture (A/B/C eval, fast mode, passing) | 6.9–8.8 s per stop |
 | `check --mode deep` on the Python fixture | 8–11 s |
 | `check` on the TypeScript fixture | 1.7–2.9 s |

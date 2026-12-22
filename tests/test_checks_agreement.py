@@ -109,7 +109,9 @@ def test_an_interrupted_run_stops_its_tests_and_cleans_up(tmp_path, *command):
     path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
     marker = f"hipson-test-{os.getpid()}-{command[0]}"
     child = subprocess.Popen([sys.executable, "-m", "hipson", *command], cwd=project, stdout=subprocess.DEVNULL,
-                             env={**os.environ, "TMPDIR": str(scratch), "PATH": path, "HIPSON_TEST_MARKER": marker})
+                             env={**os.environ, "TMPDIR": str(scratch), "PATH": path, "HIPSON_TEST_MARKER": marker},
+                             # a shell starts a background job with SIGINT ignored, and the test may run in one
+                             preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
 
     def running():
         found = []
