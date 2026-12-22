@@ -382,6 +382,19 @@ def test_a_second_defect_behind_the_same_counterexample_stays_visible(tmp_path):
 
 
 @_project_python
+def test_a_failing_input_with_a_very_long_message_is_compared_whole(tmp_path):
+    long = PROPERTY.replace("def test_split_is_exact(total, parts):\n    assert split(total, parts) == total // parts",
+                            "def test_long(total, parts):\n    assert parts != 7\n    if parts == 11:\n"
+                            "        raise ValueError('x' * 3000 + str(split(22, 11)))")
+    assert "test_long" in long
+    project = _shop(tmp_path, **{"tests/test_long.py": long})
+    _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
+    assert _compare(project)[1]["test_long"] == "inherited"
+    _edit(project, "shop/stock.py", "    return total // parts", "    return total // parts if parts != 11 else -1")
+    assert _compare(project)[1]["test_long"] in ("changed", "uncertain")
+
+
+@_project_python
 def test_a_counterexample_with_an_irrelevant_argument_is_recognised(tmp_path):
     # Hypothesis then prints one argument per line, with "# or any other generated value" behind the irrelevant one
     states = PROPERTY.replace("def test_split_is_exact(total, parts):\n    assert split(total, parts) == total // parts",
