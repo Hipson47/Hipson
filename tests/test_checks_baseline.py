@@ -314,7 +314,7 @@ def test_enable_writes_the_chosen_policy(tmp_path, policy):
 def test_a_time_limit_that_only_the_full_run_exceeds_is_shown_but_does_not_block(tmp_path):
     slow = ("import pathlib, time\nfrom hypothesis import given, settings, strategies as st\n"
             "from shop.stock import label\nMARK = pathlib.Path(__file__).with_name(\"slow.txt\")\n\n\n"
-            "@settings(max_examples=3)\n@given(st.just(\"a\"))\ndef test_slow(code):\n"
+            "@settings(max_examples=3, deadline=200)\n@given(st.just(\"a\"))\ndef test_slow(code):\n"
             "    if MARK.exists():\n        time.sleep(0.4)\n    assert label(code)\n\n\n"
             "def test_after():\n    MARK.unlink(missing_ok=True)\n")
     project = _shop(tmp_path, **{".gitignore": "__pycache__/\n.hypothesis/\nslow.txt\n", "tests/test_slow.py": slow,
@@ -331,7 +331,7 @@ def test_a_time_limit_that_only_the_full_run_exceeds_is_shown_but_does_not_block
 def test_a_time_limit_that_hypothesis_itself_calls_unreliable_does_not_block(tmp_path):
     slow = ("import pathlib, time\nfrom hypothesis import given, settings, strategies as st\n"
             "from shop.stock import label\nMARK = pathlib.Path(__file__).with_name(\"slow.txt\")\nCALLS = []\n\n\n"
-            "@settings(max_examples=3)\n@given(st.just(\"a\"))\ndef test_slow(code):\n    CALLS.append(code)\n"
+            "@settings(max_examples=3, deadline=200)\n@given(st.just(\"a\"))\ndef test_slow(code):\n    CALLS.append(code)\n"
             "    if len(CALLS) == 1 and MARK.exists():\n        time.sleep(0.4)\n    assert label(code)\n")
     project = _shop(tmp_path, **{".gitignore": "__pycache__/\n.hypothesis/\nslow.txt\n", "tests/test_slow.py": slow,
                                  "shop/stock.py": STOCK.replace("- qty - 1", "- qty")})
