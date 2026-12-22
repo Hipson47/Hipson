@@ -15,7 +15,9 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shutil
 import subprocess
+import sys
 from collections import deque
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -41,6 +43,10 @@ def ast_grep(project: Path) -> str:
         found = toolchain.find_executable(name, project)
         if found and (name != "sg" or "ast-grep" in toolchain.tool_version(found).lower()):
             return found
+    # hooks and MCP start `<python> -m hipson`: the copy installed with Hipson is then beside that interpreter, not on PATH
+    beside = shutil.which("ast-grep", path=str(Path(sys.executable).parent))
+    if beside:
+        return beside
     raise Unavailable("ast-grep is not installed", AST_GREP_FIX)
 
 

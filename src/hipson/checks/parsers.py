@@ -7,9 +7,12 @@ cannot be understood, a non-zero exit is `failed` only if the tool's convention 
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections.abc import Callable
+from pathlib import Path, PurePosixPath
 
 from hipson.checks.model import Diagnostic, Status
 
@@ -35,14 +38,83 @@ def generic(code: int, output: str, tool: str) -> ParseResult:
 # ---------------------------------------------------------------- pytest (+ Hypothesis / Schemathesis)
 
 _PYTEST_SUMMARY = re.compile(r"^=*\s*(?P<body>\d+ \w+(?: \w+)?(?:, \d+ \w+(?: \w+)?)*)\s+in [\d.]+s", re.MULTILINE)
-_PYTEST_SHORT = re.compile(r"^(FAILED|ERROR) (?P<node>\S+?(?:\[[^\]\n]*\])?)(?: - (?P<msg>.*))?$", re.MULTILINE)
+NODE = r"(?:[^\s\[]+(?:\[[^\n]*?\])?|\S+)(?= - |$)"  # parameters can contain spaces and brackets: test_x[a[0] + 1]
+_PYTEST_SHORT = re.compile(rf"^(FAILED|ERROR) (?P<node>{NODE})(?: - (?P<msg>.*))?$", re.MULTILINE)
+_PYTEST_SUBTEST = re.compile(  # pytest 9 and the pytest-subtests plugin, which prints the label first
+    r"^(?P<before>[\[(][^\n]{0,300}[\])] )?SUBFAIL(?:ED)?(?P<after>[\[(][^\n]{0,300}?[\])])? "
+    rf"(?P<node>[^\s:]+\.py::{NODE})(?: - (?P<msg>.*))?$", re.MULTILINE)
 _SOME_PASSED = re.compile(r"\b[1-9]\d* (?:\w+ )?passed\b")
 _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)$", re.MULTILINE)
 
 
+# One line, or a call spread over lines that closes at the indentation it started with.
 _HYPOTHESIS_EXAMPLE = re.compile(
-    r"(?:Falsifying (?:explicit )?example|Failing test case): (?P<example>[^\n]*?(?:\([^\n]*\)|\(\n.*?\n(?:E\s*)?\)))",
-    re.DOTALL)
+    r"^(?P<margin>E?[ \t|]*)(?:Falsifying (?:explicit )?example|Failing test case): "
+    r"(?P<example>[^\n]*\(\n(?:.{0,4000}?\n)?(?P=margin)\)|[^\n(]*\([^\n]*\))", re.DOTALL | re.MULTILINE)
+
+
+def normalize(text: str, *trees: Path | str) -> str:
+    """Remove only what differs between two runs of the same failure in two places.
+
+    Values must survive: a duration, a hexadecimal number or "line 7" in a message may be the difference that matters.
+    """
+    roots = {str(path) for tree in trees for path in (tree, os.path.realpath(tree))}
+    for root in sorted(roots, key=len, reverse=True):
+        text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
+    text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
+    if "pytest-of-" in text:  # tried once per word: from every character, a long word would take minutes
+        text = re.sub(r"(?<![^\s'\"])[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
+    text = re.sub(r"^(?!E )([^\n:]+\.\w+):\d+(:\d+)?: ", r"\1: ", text, flags=re.MULTILINE)
+    text = re.sub(r"(\b[Ff]ile [^\n]{1,500}?, line )\d+", r"\1N", text)
+    return "\n".join(line.rstrip() for line in text.strip().splitlines())
+
+
+_PYTEST_SECTION = re.compile(r"^_+ (?P<title>(?!_ )\S[^\n]*?) _+$", re.MULTILINE)
+_PYTEST_SECTION_END = re.compile(r"^(?:=+ [^\n]* =+$|-+ (?:Captured |generated ))", re.MULTILINE)
+_NOT_COMPARABLE = re.compile(r"Falsifying |Failing test case|hypothesis\.errors")  # other generated inputs in every run
+
+
+def pytest_sections(output: str) -> list[tuple[str, str]]:
+    """(title, text) of every failure pytest prints, without captured output."""
+    found = list(_PYTEST_SECTION.finditer(output))
+    sections = []
+    for index, match in enumerate(found):
+        text = output[match.end():found[index + 1].start() if index + 1 < len(found) else len(output)]
+        end = _PYTEST_SECTION_END.search(text)
+        title = re.sub(r"^ERROR (?:at setup of|at teardown of|collecting) ", "", match.group("title"))
+        sections.append((title, text[:end.start()] if end else text))
+    return sections
+
+
+def failure_digest(sections: list[tuple[str, str]], node: str, *trees: Path | str) -> str:
+    """Identity of everything pytest printed about one failing test; "" if it printed nothing that can be compared.
+
+    The one-line summary is not enough: it keeps only the first line of a message, and none beside a long test name.
+    """
+    path, _, rest = node.partition("::")
+    bare, bracket, parameters = rest.partition("[")
+    want = bare.replace("::", ".") + bracket + parameters if rest else path
+    texts = [text for title, text in sections if title == want or title.startswith((f"{want} [", f"{want} ("))
+             or (not rest and title.endswith(f"/{path}"))]
+    named = [text for text in texts if f"{PurePosixPath(path).name}:" in text]  # another file can have a test of that name
+    chosen = sorted("\n".join(line for line in normalize(text, *trees).splitlines()
+                              if line.strip("_-= ") and not re.match(r"\[gw\d+\] ", line)) for text in named or texts)
+    if not any(chosen) or any(_NOT_COMPARABLE.search(text) for text in chosen):
+        return ""
+    return hashlib.sha256("\0".join(chosen).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def failed_subtests(output: str) -> list[tuple[str, str, str]]:
+    """(node, label, message) of every failed subtest in pytest's summary."""
+    return [(match.group("node"), " ".join(filter(None, (match.group("before"), match.group("after")))).strip(),
+             (match.group("msg") or "").strip()) for match in _PYTEST_SUBTEST.finditer(output)]
+
+
+def hypothesis_examples(output: str) -> list[str]:
+    """The shrunk counterexamples, each on one line."""
+    output = re.sub(r"[ \t]+# or any other generated value$", "", output, flags=re.MULTILINE)
+    return [" ".join(re.sub(r"^E?[ \t|]*", "", match.group("example"), flags=re.MULTILINE).split())
+            for match in _HYPOTHESIS_EXAMPLE.finditer(output)]
 _ST_SECTION = re.compile(r"^_{3,} test_api_contract\[(?P<op>[^\]]+)\] _{3,}$", re.MULTILINE)
 _ST_ISSUE = re.compile(r"^[\s|]*-\s+(?P<code>ST\d+)\s+(?P<title>.+)$", re.MULTILINE)
 _ST_EXCEPTION = re.compile(r"^E\s+(?P<exc>[A-Z]\w*(?:Error|Exception)): (?P<msg>.+)$", re.MULTILINE)
@@ -67,6 +139,17 @@ def _schemathesis_failures(output: str) -> list[Diagnostic]:
     return found
 
 
+def _is_code_error(cause: str, conftest: Path) -> bool:
+    """Whether the project's own code keeps a conftest.py from loading, and not a missing package, service or variable."""
+    if re.match(r"(SyntaxError|IndentationError|TabError|NameError|UnboundLocalError|AttributeError)\b", cause):
+        return True
+    if match := re.match(r"ImportError: cannot import name .* from .*\((?P<path>[^()]+\.py)\)", cause):
+        return not {"site-packages", "dist-packages"} & set(Path(match.group("path")).parts) and "/lib/python" not in cause
+    if match := re.match(r"ModuleNotFoundError: No module named '(?P<top>\w+)\.", cause):
+        return any((parent / prefix / match.group("top")).is_dir() for parent in list(conftest.parents)[:4] for prefix in ("", "src"))
+    return False
+
+
 def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
     module = _missing_module(output)
     if module in ("pytest", "hypothesis", "schemathesis") and code != 0:
@@ -87,13 +170,15 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
         for location in _PY_LOCATION.finditer(output):
             if location.group("path").endswith(path) or path.endswith(location.group("path")):
                 line = int(location.group("line"))
-        diagnostics.append(Diagnostic(tool=tool, path=path, line=line,
+        diagnostics.append(Diagnostic(tool=tool, path=path, line=line, node=node,
                                       message=f"{match.group(1).lower()} {name or node}" + (f": {message}" if message else "")))
-    for block in _HYPOTHESIS_EXAMPLE.finditer(output):
-        text = re.sub(r"^E\s?", "", block.group("example"), flags=re.MULTILINE)
-        example = " ".join(text.split())[:400]
+    for node, label, message in failed_subtests(output):
+        path, _, name = node.partition("::")
+        diagnostics.append(Diagnostic(tool=tool, path=path, node=node, message=(
+            f"failed {name} [subtest {label}]" + (f": {message}" if message else ""))))
+    for example in hypothesis_examples(output):
         diagnostics.append(Diagnostic(tool="hypothesis", severity="error",
-                                      message=f"counterexample (shrunk): {example}"))
+                                      message=f"counterexample (shrunk): {example[:400]}"))
     if code == 0:
         if "no tests ran" in output or not summary:
             return Status.INCONCLUSIVE, "pytest exited 0 but reported no test run", diagnostics
@@ -102,6 +187,12 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
         return Status.PASSED, summary, []
     if code == 5:
         return Status.INCONCLUSIVE, "no tests were collected for the selection", diagnostics
+    broken = re.search(r"^ImportError while loading conftest '(?P<path>[^'\n]+)'", output, re.MULTILINE)
+    if code == 4 and broken:
+        cause = (re.findall(r"^E\s+(\S.*)$", output[broken.end():], re.MULTILINE) or [""])[-1]
+        if _is_code_error(cause, Path(broken.group("path"))):
+            return Status.FAILED, "a conftest.py cannot be imported, so no test ran", [Diagnostic(
+                tool=tool, path=broken.group("path"), message=f"cannot be imported: {cause}")]
     if code in (1, 2):
         if not diagnostics and locations:
             diagnostics = [Diagnostic(tool=tool, path=m.group("path"), line=int(m.group("line")), message=m.group("msg"))

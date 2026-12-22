@@ -7,7 +7,7 @@ import sys
 import time
 from unittest.mock import patch
 
-from hipson.checks import activate, runner
+from hipson.checks import activate, regression, runner
 from hipson.checks.model import CheckSpec
 from hipson.checks.planner import Plan
 
@@ -130,3 +130,9 @@ def test_enable_keeps_line_endings_and_a_second_enable_keeps_the_creation_record
     activate.disable(project)
     assert not skill.exists(), "the skill Hipson created (and later rewrote) should be removed by disable"
     assert agents.read_bytes() == b"# Rules\r\nKeep it simple.\r\n"
+
+
+def test_windows_line_ends_do_not_hide_test_names(tmp_path):
+    show = "import sys; sys.stdout.buffer.write(b'PASSED t/a.py::test_x[a b]\\r\\nFAILED t/a.py::test_y\\r\\n')"
+    run = regression.run([sys.executable, "-c", show], tmp_path, {})
+    assert (run.passed, run.failed) == (["t/a.py::test_x[a b]"], ["t/a.py::test_y"])

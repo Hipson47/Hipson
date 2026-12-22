@@ -332,6 +332,35 @@ def test_openapi_diff_check_compares_against_the_base_revision(tmp_path):
     assert result.status is Status.FAILED and "1 breaking" in result.summary
 
 
+def test_a_contract_split_over_files_is_never_reported_as_compared(tmp_path):
+    def document(fields, reference="#/components/schemas/Order"):
+        return {"openapi": "3.1.0", "paths": {"/orders": {"get": {"responses": {"200": {"content": {"application/json": {
+            "schema": {"$ref": reference}}}}}}}}, "components": {"schemas": {"Order": {"properties": fields}}}}
+
+    old, less = {"id": {"type": "integer"}, "email": {"type": "string"}}, {"id": {"type": "string"}}
+    part = "openapi-parts.json#/components/schemas/Order"
+    cases = {
+        "part": ({"components": document(old)["components"]}, {"components": document(less)["components"]}, "inconclusive"),
+        "reference": (document(old, part), {**document(old, part), "info": {"title": "new"}}, "inconclusive"),
+        "path": ({"paths": {"/orders": {"$ref": "orders.json"}}}, {"paths": {"/orders": {"$ref": "other.json"}}}, "inconclusive"),
+        "composed": (document({"id": {"allOf": [{"$ref": "a.json"}]}}), document({"id": {"allOf": [{"$ref": "b.json"}]}}),
+                     "inconclusive"),
+        "whole": (document(old), {**document(old), "info": {"title": "new"}}, "passed"),
+        "broken": (document(old), document(less), "failed"),
+        "swagger": ({"swagger": "2.0", "paths": {"/orders": {"get": {"responses": {"200": {"schema": {"type": "string"}}}}}}},
+                    {"swagger": "2.0", "paths": {"/orders": {"get": {"responses": {"200": {"schema": {"type": "integer"}}}}}}},
+                    "failed"),
+    }
+    project = _repo(tmp_path, {f"{name}.json": json.dumps(before) for name, (before, _, _) in cases.items()})
+    for name, (_, after, expected) in cases.items():
+        spec = CheckSpec(id=name, kind="contract", tier=1, component=".", reason="", internal="openapi-diff",
+                         scope=[f"{name}.json"], cwd=str(project))
+        assert contracts.openapi_diff_result(spec, project, "HEAD").status is Status.PASSED, name  # nothing changed
+        (project / f"{name}.json").write_text(json.dumps(after), encoding="utf-8")
+        result = contracts.openapi_diff_result(spec, project, "HEAD")
+        assert result.status.value == expected, (name, result.summary)
+
+
 # ---------------------------------------------------------------- runner
 
 
@@ -572,7 +601,7 @@ def test_enable_and_disable_touch_only_hipson_entries(tmp_path):
     assert json.loads(settings.read_text(encoding="utf-8")) == user_settings
     assert not (project / ".claude" / "skills").exists() and not (project / ".agents").exists()
     assert (project / "AGENTS.md").read_text(encoding="utf-8") == "# Rules\nKeep it simple.\n"
-    assert json.loads((project / ".codex" / "hooks.json").read_text(encoding="utf-8")) == {}
+    assert not (project / ".codex").exists()  # Hipson created it
 
 
 def test_integrity_ignores_patterns_quoted_in_strings(tmp_path):
@@ -813,12 +842,12 @@ def test_prove_does_not_count_setup_errors_or_empty_collection_as_detection(tmp_
         report = regression.prove(project, "HEAD", ["tests/test_fixture.py"])
     assert report["results"][0]["verdict"] == "not-detected", report  # conftest overlaid: passes on base too
     setup_only = regression.Run(code=1, output="ERROR tests/test_x.py::test_x - fixture 'f' not found\n")
-    assert regression._interface_only(setup_only, "python")
+    assert regression.interface_only(setup_only, "python")
     for code in (3, 5):
-        assert regression._interface_only(regression.Run(code=code, output="no tests ran in 0.01s"), "python")
+        assert regression.interface_only(regression.Run(code=code, output="no tests ran in 0.01s"), "python")
     rust = regression.Run(code=101, output="error[E0599]: no method named `mul` found\nerror: could not compile `x`\n")
-    assert regression._interface_only(rust, "rust")
+    assert regression.interface_only(rust, "rust")
     js = regression.Run(code=1, output="TypeError: mul is not a function\n  const expected = 6;\n Unexpected token\n")
-    assert regression._interface_only(js, "node")
+    assert regression.interface_only(js, "node")
     js_assert = regression.Run(code=1, output="AssertionError: expected 5 to be 6 // Object.is equality\n")
-    assert not regression._interface_only(js_assert, "node")
+    assert not regression.interface_only(js_assert, "node")

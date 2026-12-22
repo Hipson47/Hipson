@@ -7,7 +7,8 @@ project's interpreter) and compares it with the committed document.
 The breaking-change rules are deliberately conservative and documented, not a full OpenAPI semantics:
 removed paths/operations/2xx responses, new required parameters or request properties, newly required
 request bodies, removed request enum values, removed or no-longer-required response properties and type
-changes. Composition keywords (anyOf/oneOf/allOf) are compared only structurally.
+changes. Composition keywords (anyOf/oneOf/allOf) are compared only structurally. References to other files
+are not followed: a document that needs them is never reported as compared.
 """
 
 from __future__ import annotations
@@ -62,16 +63,17 @@ class _Differ:
         self.new_doc = new
         self.breaking: list[str] = []
         self.other: list[str] = []
+        self.unread: set[str] = set()  # references that lead out of the document or nowhere
 
     def resolve(self, doc: dict[str, Any], schema: Any) -> Any:
         seen = 0
         while isinstance(schema, dict) and "$ref" in schema and seen < MAX_DEPTH:
             ref = str(schema["$ref"])
-            if not ref.startswith("#/"):
-                return {}
-            node: Any = doc
+            node: Any = doc if ref.startswith("#/") else None
             for part in ref[2:].split("/"):
-                node = node.get(part.replace("~1", "/").replace("~0", "~"), {}) if isinstance(node, dict) else {}
+                node = node.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(node, dict) else None
+            if node is None:
+                self.unread.add(ref)
             schema = node
             seen += 1
         return schema if isinstance(schema, dict) else {}
@@ -86,6 +88,7 @@ class _Differ:
             if not isinstance(new_item, dict):
                 self.breaking.append(f"removed path {path}")
                 continue
+            old_item, new_item = self.resolve(self.old_doc, old_item), self.resolve(self.new_doc, new_item)
             for method in HTTP_METHODS:
                 if method in new_item and method not in old_item:
                     self.other.append(f"added operation {method.upper()} {path}")
@@ -177,13 +180,40 @@ def _json_schema(container: dict[str, Any]) -> Any:
     for media in ("application/json", *content.keys()):
         if media in content:
             return (content[media] or {}).get("schema")
-    return None
+    return container.get("schema")  # Swagger 2
 
 
 def compare(old: dict[str, Any], new: dict[str, Any]) -> tuple[list[str], list[str]]:
     differ = _Differ(old, new)
     differ.run()
     return differ.breaking, differ.other
+
+
+def _outside(document: Any) -> set[str]:
+    """References to other files, also below keywords that the rules do not compare."""
+    found, left = set(), [document]
+    while left:
+        node = left.pop()
+        if isinstance(node, dict):
+            if isinstance(node.get("$ref"), str) and not node["$ref"].startswith("#"):
+                found.add(node["$ref"])
+            left += node.values()
+        elif isinstance(node, list):
+            left += node
+    return found
+
+
+def not_compared(old: dict[str, Any], new: dict[str, Any]) -> str:
+    """Why "no breaking changes" would say too much about these two documents; "" if they were read completely."""
+    if old == new:
+        return ""
+    if "paths" not in old and "paths" not in new:
+        return "it has no paths, so it is a part of a contract that is split over files"
+    differ = _Differ(old, new)
+    differ.run()
+    if unread := differ.unread | _outside(old) | _outside(new):
+        return f"{len(unread)} reference(s) lead to other files or nowhere, e.g. {min(unread)[:120]}"
+    return ""
 
 
 def _diagnostics(path: str, breaking: list[str], other: list[str]) -> list[Diagnostic]:
@@ -216,6 +246,10 @@ def openapi_diff_result(spec: CheckSpec, project: Path, base: str) -> CheckResul
             summary=f"{len(breaking)} breaking change(s) against {base}",
             fix="keep the old contract, or version the API; an intended break must be acknowledged with "
                 "`hipson: allow spec-weakened -- <reason>` and communicated to consumers")
+    if reason := not_compared(old, new):
+        return CheckResult(id=spec.id, kind=spec.kind, status=Status.INCONCLUSIVE, diagnostics=_diagnostics(path, [], other),
+                           summary=f"{path} changed, but was not compared completely: {reason}",
+                           fix="compare the bundled contract, or check the parts that changed by hand")
     return CheckResult(id=spec.id, kind=spec.kind, status=Status.PASSED, diagnostics=_diagnostics(path, [], other),
                        summary=f"no breaking changes against {base} ({len(other)} compatible change(s))")
 

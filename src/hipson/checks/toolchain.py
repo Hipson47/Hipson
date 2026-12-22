@@ -98,17 +98,39 @@ def python_for(component: Path, project: Path) -> list[str] | None:
             if uv:
                 # --project keeps the environment stable when a check runs from a scratch directory
                 return [uv, "run", "--no-sync", "--project", str(root), "python"]
-    for name in ("python3", "python"):
+    for name in ("python", "python3") if WINDOWS else ("python3", "python"):
         found = find_executable(name)
-        if found:
+        if found and not _is_store_placeholder(found):
             return [found]
     return None
+
+
+@lru_cache(maxsize=8)
+def _is_store_placeholder(executable: str) -> bool:
+    """Windows puts `python3.exe` stubs on PATH that only advertise the Microsoft Store; a real one there runs."""
+    if not WINDOWS or "windowsapps" not in executable.lower():
+        return False
+    try:
+        return subprocess.run([executable, "-c", ""], capture_output=True, timeout=30).returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        return True
 
 
 _MODULE_PROBE = (
     "import importlib.util as u, json, sys\n"
     "print(json.dumps({m: u.find_spec(m) is not None for m in sys.argv[1:]}))"
 )
+
+
+@lru_cache(maxsize=32)
+def python_paths(python: tuple[str, ...], cwd: str) -> tuple[str, ...]:
+    """The interpreter's import path without the current directory, including what .pth files of editable installs add."""
+    try:
+        completed = subprocess.run([*python, "-X", "utf8", "-c", "import sys; print('\\n'.join(sys.path[1:]))"], cwd=cwd,
+                                   capture_output=True, text=True, encoding="utf-8", timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ()
+    return tuple(line for line in completed.stdout.splitlines() if line) if completed.returncode == 0 else ()
 
 
 def python_modules(python: tuple[str, ...], modules: tuple[str, ...], cwd: str) -> dict[str, bool]:

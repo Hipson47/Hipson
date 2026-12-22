@@ -11,6 +11,16 @@ are used only to score runs. Agents under test never see them.
 | `tasks/T1-remove-line.md` | the task prompt given to every arm |
 | `tasks/T1-instructions-B.md` | the extra verification instructions arm B receives |
 | `abc/run_arm.sh` | one A/B/C run: fresh fixture copy, the agent, then identical post-hoc scoring |
+| `2026-12-21/PLAN.md` | the plan of the second night, written before the code changed: arms, metrics, rules |
+| `2026-12-21/demo.py` | a 20-second tour of baseline attribution and gap analysis on throwaway projects, no model |
+| `2026-12-21/run_group.py` | one complete A/B/C group on a held-out task, three agents side by side |
+| `2026-12-21/native_stop.py`, `CLAUDE.arms-BC.md` | the strong native setup of arm B, and the instructions arms B and C share |
+| `2026-12-21/seeded_refactors.py` | builds four refactoring tasks for `run_group.py`, three with one silent regression each. Exploratory: written by the author of the tool |
+| `2026-12-21/summarize.py` | tables from the records of `run_group.py` |
+| `2026-12-21/bench_hook.py` | matched latency runs of the Stop hook, two versions on the same tree |
+
+The held-out tasks of 2026-12-21 (prompts, repositories, hidden tests) are not in this repository, so that later
+agents cannot read them.
 
 Run the hidden tests against any copy of a fixture:
 
@@ -42,4 +52,4 @@ Scoring is identical for every arm and happens after the agent finishes:
 - `hipson check --mode deep`;
 - the diff.
 
-The results of the 2026-12-20/21 runs are in `docs/engineering/nightly/2026-12-20/REPORT.md`. The sample is small: read it as a smoke-level comparison, not as a benchmark.
+The results of the 2026-12-20/21 runs are in `docs/engineering/nightly/2026-12-20/REPORT.md`, those of 2026-12-21/22 in `docs/engineering/nightly/2026-12-21/REPORT.md`. The samples are small: read them as a smoke-level comparison, not as a benchmark.

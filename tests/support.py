@@ -65,6 +65,23 @@ def skip_failure(reason: str) -> str | None:
     return None
 
 
+def each(*cases):
+    """Run a test once per case, each time in its own directory (scripts/run_tests.py gives tests only `tmp_path`)."""
+    def decorate(test):
+        def run(tmp_path):
+            for number, case in enumerate(cases):
+                directory = tmp_path / f"case{number}"
+                directory.mkdir()
+                try:
+                    test(directory, *(case if isinstance(case, tuple) else (case,)))
+                except Exception as exc:
+                    exc.add_note(f"case {number}: {case!r}")
+                    raise
+        run.__name__, run.__doc__ = test.__name__, test.__doc__
+        return run
+    return decorate
+
+
 def hipson_cli() -> str | None:
     """The installed CLI: HIPSON_BIN, then PATH, then this checkout's .venv (CI installs without one)."""
     # An explicit override is authoritative; do not hide a broken override with a fallback.

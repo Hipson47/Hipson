@@ -49,6 +49,8 @@ class Diagnostic:
     column: int = 0
     code: str = ""
     severity: str = "error"
+    node: str = ""  # test id that selects exactly this failure, when the tool has one
+    digest: str = ""  # of everything the tool printed about this failure; the message can be cut short
 
     def render(self) -> str:
         where = self.path
@@ -123,7 +125,8 @@ class CheckResult:
         if self.argv:
             data["argv"] = self.argv
         if self.diagnostics:
-            data["diagnostics"] = [asdict(item) for item in self.diagnostics]
+            data["diagnostics"] = [{key: value for key, value in asdict(item).items() if key not in ("node", "digest") or value}
+                                   for item in self.diagnostics]
         for key in ("tail", "fix", "note"):
             if getattr(self, key):
                 data[key] = getattr(self, key)
@@ -204,11 +207,11 @@ def render_feedback(results: list[CheckResult], *, verbose: bool = False, max_di
         if result.note:
             lines.append(f"  note: {result.note}")
         if result.status is Status.FAILED and result.argv:
-            lines.append(f"  rerun: {' '.join(_quote(part) for part in result.argv)}")
+            lines.append(f"  rerun: {' '.join(quote(part) for part in result.argv)}")
     return "\n".join(lines)
 
 
-def _quote(part: str) -> str:
+def quote(part: str) -> str:
     if not part or any(char in part for char in " \t\"'$`\\|&;<>()*?[]{}"):
         return "'" + part.replace("'", "'\\''") + "'"
     return part

@@ -16,23 +16,26 @@ in `.hipson/allow`, acknowledges a rule. A reason is mandatory. Acknowledged fin
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import io
 import re
 import tokenize
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hipson.checks import gitutil
+from hipson.checks import claims, gitutil
 from hipson.checks.model import CheckResult, Diagnostic, Status
 from hipson.checks.profile import is_test_path
+from hipson.redaction import redact_text
 
 RULES = {
     "test-deleted": "a test file was deleted",
     "test-removed": "a test case was removed",
     "assert-removed": "assertions were removed from tests",
+    "assert-weakened": "an assertion was replaced by one that states less",
+    "test-unreadable": "a test file cannot be compared with its earlier version",
     "skip-added": "a test was skipped, ignored or marked as expected to fail",
     "only-added": "a focused test (.only/fit) hides the rest of the suite",
     "suppression-added": "a blanket type/lint suppression was added",
@@ -55,6 +58,7 @@ CONFIG_FILES = {"pyproject.toml", "setup.cfg", "tox.ini", "mypy.ini", ".mypy.ini
                 ".pre-commit-config.yaml", "Makefile", "justfile", "noxfile.py", "conftest.py", ".coveragerc"}
 
 SKIP_PATTERNS = [
+    r"^\s*__test__\s*=\s*False",
     r"@pytest\.mark\.(skip|skipif|xfail)\b", r"\bpytest\.(skip|xfail)\(", r"@unittest\.(skip|expectedFailure)",
     r"\bself\.skipTest\(", r"\b(it|test|describe|suite|context)\.(skip|todo|fails)\(", r"\b(xit|xtest|xdescribe)\(",
     r"#\[ignore\b", r"\bt\.Skip\(", r"^\s*pytestmark\s*=.*\bmark\.(skip|skipif|xfail)\b",
@@ -134,7 +138,6 @@ SPEC_CONSTRAINT = re.compile(
     r"^\s*(val|def|temporal)\s+\w*(inv|Inv|safety|Safety|prop|Prop)\w*|^\s*assert\b|^\s*(INVARIANT|PROPERTY)\b|"
     r"\brequired\b"
 )
-PY_ASSERT_CALLS = re.compile(r"^(assert\w*|fail\w*)$")
 
 
 @dataclass
@@ -201,8 +204,8 @@ def _attach_code_view(project: Path, change: FileChange) -> None:
     view = None
     if change.path.endswith((".py", ".pyi")):
         try:
-            view = _python_code_view((project / change.path).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+            view = _python_code_view(gitutil.read_text(project, change.path) or "")
+        except (OSError, RecursionError, MemoryError):
             view = None
     for line, text in change.added:
         change.code[line] = view[line] if view and line in view else _STRING_LITERAL.sub('""', text)
@@ -304,41 +307,65 @@ def _matches(patterns: list[str], text: str) -> bool:
     return any(re.search(pattern, text) for pattern in patterns)
 
 
-def _python_tests(source: str | None) -> tuple[dict[str, int], int] | None:
-    """Test functions (qualified by class) with their own assertion counts, plus asserts outside tests."""
+def _python_tests(source: str | None) -> tuple[dict[str, claims.TestClaims], claims.TestClaims] | str:
+    """Claims by test, or why the text cannot be read."""
     if source is None:
-        return {}, 0
+        return {}, claims.TestClaims()
     try:
-        tree = ast.parse(source)
-    except (SyntaxError, ValueError):
-        return None
-    tests: dict[str, int] = {}
-    other = 0
+        return claims.read(source.removeprefix("\ufeff"))
+    except (SyntaxError, ValueError) as exc:
+        return f"not valid Python: {exc}"
+    except (RecursionError, MemoryError):
+        return "nested too deep to be read"
 
-    def count(node: ast.AST) -> int:
-        total = 0
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Assert):
-                total += 1
-            elif isinstance(sub, ast.Call):
-                func = sub.func
-                name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-                if PY_ASSERT_CALLS.match(name) or name in {"raises", "warns", "approx"}:
-                    total += 1
-        return total
 
-    def visit(node: ast.AST, prefix: str) -> None:
-        nonlocal other
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.ClassDef):
-                visit(child, f"{prefix}{child.name}.")
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
-                tests[prefix + child.name] = count(child)
-            else:
-                other += count(child)
+@dataclass
+class _PythonTests:
+    """Tests of all changed files, so that a renamed, moved or split test is not reported as removed."""
 
-    visit(tree, "")
-    return tests, other
+    removed: list[tuple[str, str, claims.TestClaims]] = field(default_factory=list)
+    lost: list[tuple[str, str, claims.TestClaims, claims.TestClaims]] = field(default_factory=list)
+    added: list[tuple[str, claims.TestClaims]] = field(default_factory=list)
+
+    def findings(self) -> list[Finding]:
+        found: list[Finding] = []
+        # every new test and claim stands in for one old one only
+        fresh = [test for _, test in self.added]
+        by_name = dict(self.added)
+        left = Counter(claim.key for test in fresh for claim in test.claims)
+
+        def taken(keys: Counter[str]) -> bool:
+            if not keys or keys - left or not all("(" in key for key in keys):  # `assert flag` alone could be about anything
+                return False
+            left.subtract(keys)
+            return True
+
+        def use(test: claims.TestClaims) -> None:
+            fresh.remove(test)
+            left.subtract(Counter(claim.key for claim in test.claims))
+
+        for path, name, old in self.removed:
+            same = next((test for test in fresh if test.body == old.body and test.count >= old.count), None)
+            if same is not None:  # renamed or moved
+                use(same)
+                continue
+            moved = by_name.get(name)
+            missing = claims.unstated(old, moved) if moved is not None else []
+            if moved is not None and any(test is moved for test in fresh) and (not missing or len(missing) < len(old.claims)):
+                use(moved)  # moved to another file and edited there
+                if missing:
+                    found.append(Finding("assert-removed", "error", path, f"`{name}` no longer states `{missing[0].text}`"[:300]))
+                elif moved.count < old.count:
+                    self.lost.append((path, name, old, moved))
+                found += [Finding("assert-weakened", "error", path, f"`{name}`: {message}"[:300])
+                          for _, message in claims.weakened(old, moved)]
+            elif not taken(Counter(claim.key for claim in old.claims)):
+                found.append(Finding("test-removed", "error", path, f"test `{name}` no longer exists"))
+        for path, name, old, new in self.lost:
+            if not taken(Counter(claim.key for claim in old.claims) - Counter(claim.key for claim in new.claims)):
+                found.append(Finding("assert-removed", "error", path,
+                                     f"`{name}`: assertions went from {old.count} to {new.count}"))
+        return found
 
 
 def _load_allow_file(project: Path) -> tuple[list[dict[str, str]], list[str]]:
@@ -365,7 +392,7 @@ def analyze(project: Path, base: str = "HEAD") -> IntegrityReport:
     if not gitutil.git_root(project):
         return IntegrityReport(base=base, findings=[], files=0, allowances=[], error="not a git repository")
     if not gitutil.resolve_ref(project, base):
-        return IntegrityReport(base=base, findings=[], files=0, allowances=[], error=f"unknown base revision {base}")
+        return IntegrityReport(base=base, findings=[], files=0, allowances=[], error=gitutil.unknown_base(base))
     changes = parse_diff(gitutil.diff_text(project, base, context=0))
     for change in changes:
         _attach_code_view(project, change)
@@ -382,13 +409,10 @@ def analyze(project: Path, base: str = "HEAD") -> IntegrityReport:
                         inline.setdefault(change.path, {})[rule] = reason
                     else:
                         problems.append(f"{change.path}: `hipson: allow {rule}` has no reason (`-- <reason>`)")
-    python_removed_tests: list[tuple[str, str]] = []
-    python_current_tests: set[str] = set()
+    python_tests = _PythonTests()
     for change in changes:
-        findings.extend(_check_file(project, base, change, python_removed_tests, python_current_tests))
-    for path, name in python_removed_tests:
-        if name not in python_current_tests:  # a test moved to another changed file keeps its qualified name
-            findings.append(Finding("test-removed", "error", path, f"test `{name}` no longer exists"))
+        findings.extend(_check_file(project, base, change, python_tests))
+    findings.extend(python_tests.findings())
     for problem in problems:
         findings.append(Finding("allow-invalid", "warning", problem.split(":", 1)[0], problem))
     for finding in findings:
@@ -411,14 +435,12 @@ def _has_rust_tests(project: Path, base: str, change: FileChange) -> bool:
     texts = [text for _, text in change.added + change.removed]
     if change.status != "added":
         texts.append(gitutil.show(project, base, change.path) or "")
-    current = project / change.path
-    if change.status != "deleted" and current.is_file():
-        texts.append(current.read_text(encoding="utf-8", errors="replace"))
+    if change.status != "deleted":
+        texts.append(gitutil.read_text(project, change.path) or "")
     return any("#[cfg(test)]" in text or re.search(r"#\[(tokio::)?test\b", text) for text in texts)
 
 
-def _check_file(project: Path, base: str, change: FileChange, removed_tests: list[tuple[str, str]],
-                current_tests: set[str]) -> list[Finding]:
+def _check_file(project: Path, base: str, change: FileChange, tests: _PythonTests) -> list[Finding]:
     path = change.path
     name = PurePosixPath(path).name
     test_file = is_test_path(path) or (path.endswith(".rs") and _has_rust_tests(project, base, change))
@@ -431,18 +453,23 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
         add("test-deleted", "test file deleted")
     if test_file and path.endswith(".py"):
         before = _python_tests(gitutil.show(project, base, path) if change.status != "added" else None)
-        after_text = (project / path).read_text(encoding="utf-8", errors="replace") \
-            if change.status != "deleted" and (project / path).is_file() else None
-        after = _python_tests(after_text)
-        if before is not None and after is not None:
-            for test in sorted(set(before[0]) - set(after[0])):
-                removed_tests.append((path, test))
-            current_tests.update(after[0])
+        after = _python_tests(gitutil.read_text(project, path) if change.status != "deleted" else None)
+        if isinstance(before, str) or isinstance(after, str):
+            # tests that could be read before and cannot now may be gone; otherwise nothing is known to be lost
+            hides = isinstance(after, str) and not isinstance(before, str) and bool(before[0] or before[1].count)
+            problem = after if isinstance(after, str) else f"the version on the base is {before}"
+            found.append(Finding("test-unreadable", "error" if hides else "warning", path, problem[:300]))
+        else:
+            tests.removed += [(path, test, before[0][test]) for test in sorted(set(before[0]) - set(after[0]))]
+            tests.added += [(test, after[0][test]) for test in sorted(set(after[0]) - set(before[0]))]
             for test in sorted(set(before[0]) & set(after[0])):
-                if after[0][test] < before[0][test]:
-                    add("assert-removed", f"`{test}`: assertions went from {before[0][test]} to {after[0][test]}")
-            if after[1] < before[1] and change.status != "deleted":
-                add("assert-removed", f"assertions outside test functions went from {before[1]} to {after[1]}")
+                was, now = before[0][test], after[0][test]
+                if now.count < was.count:
+                    tests.lost.append((path, test, was, now))
+                for line_now, message in claims.weakened(was, now):
+                    add("assert-weakened", f"`{test}`: {message}"[:300], line_now or None)
+            if after[1].count < before[1].count and change.status != "deleted":
+                add("assert-removed", f"assertions outside test functions went from {before[1].count} to {after[1].count}")
     elif test_file:
         test_decl = re.compile(r"\b(it|test|describe)\s*\(\s*['\"`]([^'\"`]+)|fn\s+(test_\w+)")
         removed_names = {m.group(0) for _, text in change.removed if (m := test_decl.search(text))}
@@ -530,12 +557,15 @@ def _check_file(project: Path, base: str, change: FileChange, removed_tests: lis
 
 def as_result(report: IntegrityReport) -> CheckResult:
     if report.error:
-        return CheckResult(id="integrity.guard", kind="integrity", status=Status.NOT_APPLICABLE, summary=report.error)
+        # A repository without a commit has nothing to compare with. A base that somebody named must exist.
+        missing = report.error == gitutil.unknown_base(report.base) and report.base != "HEAD"
+        return CheckResult(id="integrity.guard", kind="integrity", summary=report.error,
+                           status=Status.INCONCLUSIVE if missing else Status.NOT_APPLICABLE)
     diagnostics = [
         Diagnostic(tool="integrity", path=item.path, line=item.line or 0, code=item.rule,
                    severity="info" if item.acknowledged else item.severity,
-                   message=(f"{RULES.get(item.rule, item.rule)}: {item.message}"
-                            + (f" [acknowledged: {item.reason}]" if item.acknowledged else "")))
+                   message=redact_text(f"{RULES.get(item.rule, item.rule)}: {item.message}"
+                                       + (f" [acknowledged: {item.reason}]" if item.acknowledged else "")))
         for item in sorted(report.findings, key=lambda f: (f.acknowledged, f.severity != "error", f.path))
     ]
     blocking = report.blocking

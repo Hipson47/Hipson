@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar
 
 from hipson.checks import gitutil, parsers
 from hipson.checks.model import (
@@ -37,6 +38,9 @@ from hipson.checks.model import (
 from hipson.checks.planner import Plan
 
 TAIL_LINES = 40
+UNSTABLE = "failed once beside the contract check and passed when repeated alone"
+MAX_REDACTED = 100_000
+MAX_DIGESTS = 500  # failing tests whose whole report is hashed
 CACHE_FILE = "last-check.json"
 
 
@@ -68,19 +72,31 @@ class _RunningProcesses:
                     _kill_group(child)
 
 
+_Item = TypeVar("_Item")
+_Result = TypeVar("_Result")
 _parallel_processes: ContextVar[_RunningProcesses | None] = ContextVar("_parallel_processes", default=None)
+
+
+def _text(output: bytes) -> str:
+    return output.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
 def _tail(text: str) -> str:
     from hipson.redaction import redact_text
 
-    lines = text.strip().splitlines()[-TAIL_LINES:]
-    return redact_text("\n".join(line[:400] for line in lines))
+    # redacted before it is cut: half a key or an opening quote alone is not recognised any more
+    lines = redact_text(text.strip()[-MAX_REDACTED:]).splitlines()[-TAIL_LINES:]
+    for mark in ("hipson: this run also failed", "hipson: failing tests: "):  # said before other output at exit
+        last = text.rfind(f"\n{mark}") + 1
+        if last and not any(line.startswith(mark) for line in lines):
+            lines.insert(0, redact_text(text[last:last + 2000].splitlines()[0]))
+    return "\n".join(line[:400] for line in lines)
 
 
-def _env(spec: CheckSpec) -> dict[str, str]:
+def environment(spec: CheckSpec) -> dict[str, str]:
     env = dict(os.environ)
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")  # the output is read as UTF-8; Windows pipes default to the ANSI page
     env["NO_COLOR"] = "1"
     for key, value in spec.env.items():
         if key == "PATH":
@@ -112,7 +128,7 @@ def run_process(argv: list[str], *, cwd: str, timeout: float, env: dict[str, str
     try:
         try:
             output, _ = child.communicate(timeout=timeout)
-            return child.returncode, output.decode("utf-8", "replace"), ""
+            return child.returncode, _text(output), ""
         except subprocess.TimeoutExpired as expired:
             exited = child.poll()  # the tool itself may have finished while something it started holds the pipe
             _kill_group(child)
@@ -143,7 +159,7 @@ def _drain(child: subprocess.Popen[bytes], expired: subprocess.TimeoutExpired) -
             child.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-    return output.decode("utf-8", "replace") if isinstance(output, bytes) else (output or "")
+    return _text(output) if isinstance(output, bytes) else (output or "")
 
 
 def _kill_group(child: subprocess.Popen[bytes]) -> None:
@@ -168,7 +184,13 @@ def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | Non
     if deadline is not None and started >= deadline and not spec.unavailable and spec.internal != "skip":
         return _budget_exhausted(spec)
     timeout = spec.timeout if deadline is None else min(spec.timeout, deadline - started)
-    result = _execute(spec, project, plan, timeout)
+    try:
+        result = execute_spec(spec, project, plan, timeout)
+    except Exception as exc:  # one check that breaks must not take the others with it
+        # The change itself can be what the guard cannot read, so a guard that breaks fails.
+        broken = Status.FAILED if spec.internal == "integrity" else Status.INCONCLUSIVE
+        result = CheckResult(id=spec.id, kind=spec.kind, status=broken,
+                             summary=f"the check itself broke: {type(exc).__name__}: {exc}"[:300])
     elapsed = time.monotonic() - started
     if (deadline is not None and spec.internal in ("integrity", "openapi-diff") and elapsed >= timeout
             and result.status is not Status.FAILED):  # a completed failure stays a failure
@@ -183,7 +205,7 @@ def execute(spec: CheckSpec, project: Path, plan: Plan, *, deadline: float | Non
     return result
 
 
-def _execute(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
+def execute_spec(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
     if spec.unavailable:
         return CheckResult(id=spec.id, kind=spec.kind, status=Status.UNAVAILABLE, summary=spec.unavailable, fix=spec.fix)
     if spec.internal == "skip":
@@ -203,12 +225,14 @@ def _execute(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> Chec
         return contracts.openapi_drift_result(spec, project, timeout=timeout)
     if spec.internal == "schemathesis":
         return _schemathesis(spec, timeout)
+    if spec.internal == "schemathesis-rejects":
+        return _schemathesis_rejects(spec, project, plan, timeout)
     return _run_spec(spec, timeout)
 
 
 def _run_spec(spec: CheckSpec, timeout: float, extra_argv: list[str] | None = None, cwd: str | None = None) -> CheckResult:
     argv = [*spec.argv, *(extra_argv or [])]
-    code, output, error = run_process(argv, cwd=cwd or spec.cwd, timeout=timeout, env=_env(spec))
+    code, output, error = run_process(argv, cwd=cwd or spec.cwd, timeout=timeout, env=environment(spec))
     if error == "missing":
         return CheckResult(id=spec.id, kind=spec.kind, status=Status.UNAVAILABLE, summary=output, argv=spec.argv,
                            fix=spec.fix or f"install {Path(argv[0]).name}")
@@ -218,7 +242,16 @@ def _run_spec(spec: CheckSpec, timeout: float, extra_argv: list[str] | None = No
     if code is None:  # run_process returns None only together with an error kind handled above
         return CheckResult(id=spec.id, kind=spec.kind, status=Status.INCONCLUSIVE, summary="no exit status",
                            argv=spec.argv, tail=_tail(output))
+    from hipson.redaction import redact_text
+
     status, summary, diagnostics = parsers.parse(spec.parser, code, output, spec.tool or spec.parser)
+    diagnostics = [replace(item, message=redact_text(item.message)) for item in diagnostics]
+    if spec.parser == "pytest" and any(item.node for item in diagnostics):
+        sections, known = parsers.pytest_sections(output), {item.node: "" for item in diagnostics if item.node}
+        root = spec.cwd.removesuffix(os.sep + os.path.normpath(spec.component)) if spec.component != "." else spec.cwd
+        for node in list(known)[:MAX_DIGESTS]:
+            known[node] = parsers.failure_digest(sections, node, root)
+        diagnostics = [replace(item, digest=known.get(item.node, "")) for item in diagnostics]
     return CheckResult(id=spec.id, kind=spec.kind, status=status, summary=summary, exit_code=code, argv=spec.argv,
                        diagnostics=diagnostics, tail="" if status is Status.PASSED else _tail(output),
                        fix=spec.fix if status is Status.UNAVAILABLE else "")
@@ -243,6 +276,9 @@ if {selection!r} == "default":
     from schemathesis.checks import not_a_server_error
     from schemathesis.specs.openapi.checks import content_type_conformance, response_schema_conformance
     CHECKS = [not_a_server_error, response_schema_conformance, content_type_conformance]
+elif {selection!r} == "rejects":
+    from schemathesis.specs.openapi.checks import negative_data_rejection
+    CHECKS = [negative_data_rejection]
 
 
 @schema.parametrize()
@@ -276,10 +312,62 @@ def _schemathesis(spec: CheckSpec, timeout: float) -> CheckResult:
         return result
 
 
+def _schemathesis_rejects(spec: CheckSpec, project: Path, plan: Plan, timeout: float) -> CheckResult:
+    """Input that the contract forbids, that the base rejected and that is accepted now.
+
+    Many correct apps accept some input their schema forbids (coercion, for example), so an operation that already
+    did so on the base is named in the note and not reported as a failure.
+    """
+    from hipson.checks import regression
+
+    started = time.monotonic()
+    result = _schemathesis(replace(spec, scope=[*spec.scope[:2], "rejects"], env=dict(spec.env)), timeout)
+    result.note = "input that violates the contract must still be rejected wherever the base rejected it"
+    if result.status is not Status.FAILED:
+        return result
+
+    def operation(item: Diagnostic) -> str:
+        return item.message.split(": ", 1)[0]
+
+    base = gitutil.resolve_ref(project, plan.base)
+    scratch = Path(tempfile.mkdtemp(prefix="hipson-rejects-")).resolve()
+    try:
+        tree = scratch / "base"
+        tree.mkdir()
+        if base is None or not gitutil.is_ancestor(project, base):
+            raise RuntimeError("the base is not an ancestor of HEAD, so its code is not run")
+        regression.extract_base(project, base, tree)
+        regression.link_environments(project, tree, {spec.component})
+
+        def moved(value: str) -> str:
+            return str(tree) + value[len(str(project)):] if value.startswith(str(project)) else value
+
+        before = _schemathesis(replace(spec, cwd=moved(spec.cwd), env=dict(spec.env),
+                                       scope=[spec.scope[0], moved(spec.scope[1]), "rejects"]),
+                               max(1.0, timeout - (time.monotonic() - started)))
+    except (OSError, RuntimeError) as exc:
+        return replace(result, status=Status.INCONCLUSIVE, summary=f"could not compare with the base: {exc}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if before.status not in (Status.PASSED, Status.FAILED) or not result.diagnostics:
+        return replace(result, status=Status.INCONCLUSIVE,
+                       summary=f"invalid input is accepted now, but the base could not be compared: {before.summary}")
+    known = {operation(item) for item in before.diagnostics}
+    fresh = [item for item in result.diagnostics if operation(item) not in known]
+    old = sorted({operation(item) for item in result.diagnostics} & known)
+    if old:
+        result.note += f"; already accepted on the base: {', '.join(old[:5])}"
+    if not fresh:
+        return replace(result, status=Status.PASSED, summary="no operation accepts more invalid input than on the base",
+                       diagnostics=[], tail="", exit_code=0)
+    return replace(result, diagnostics=fresh, tail="",
+                   summary=f"{len(fresh)} operation(s) accept input that the contract forbids and the base rejected")
+
+
 # ---------------------------------------------------------------------------- orchestration
 
 def _signature(plan: Plan, keep_going: bool) -> str:
-    payload = json.dumps([plan.base, keep_going, [check.public() for check in plan.checks]], sort_keys=True).encode()
+    payload = json.dumps(["v2", plan.base, keep_going, [check.public() for check in plan.checks]], sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
@@ -290,23 +378,60 @@ def _load_cache(project: Path) -> dict[str, Any]:
         return {}
 
 
-def _run_parallel(specs: list[CheckSpec], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+def parallel(function: Callable[[_Item], _Result], items: list[_Item], workers: int = 4) -> list[_Result]:
+    """Call `function` for all items at the same time; an interruption kills every process they started."""
     processes = _RunningProcesses()
 
-    def worker(spec: CheckSpec) -> CheckResult:
+    def worker(item: _Item) -> _Result:
         token = _parallel_processes.set(processes)
         try:
-            return run_check(spec)
+            return function(item)
         finally:
             _parallel_processes.reset(token)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(specs))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as pool:
         try:
-            return list(pool.map(worker, specs))
+            return list(pool.map(worker, items))
         except BaseException:
             processes.cancel()
             pool.shutdown(wait=False, cancel_futures=True)  # queued in-process checks must not start
             raise
+
+
+_FUZZERS = ("schemathesis", "schemathesis-rejects")  # in-process, no server, each in its own temporary directory
+
+
+def _run_beside_fuzzers(specs: list[CheckSpec], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+    """Contract fuzzing next to the test suites. Suites still run one after another.
+
+    The app under test may share something with its own tests (a database, a file), so anything but a pass is
+    run again alone. If it passes then, either the two disturbed each other or the suite is unstable: that is not
+    a failure of this change for certain, but it is not a pass either.
+    """
+    suites = [spec for spec in specs if spec.internal not in _FUZZERS]
+    groups = [group for group in [suites, *([spec] for spec in specs if spec.internal in _FUZZERS)] if group]
+    ordered = [spec for group in groups for spec in group]
+    results = {id(spec): result for spec, result in zip(ordered, _run_parallel(groups, run_check), strict=True)}
+
+    def settle(spec: CheckSpec) -> CheckResult:
+        first = results[id(spec)]
+        if first.status not in (Status.FAILED, Status.INCONCLUSIVE):
+            return first
+        alone = run_check(spec)
+        if first.status is Status.FAILED and alone.status is Status.PASSED:
+            what = first.diagnostics[0].message[:160] if first.diagnostics else first.summary
+            alone.status, alone.summary = Status.INCONCLUSIVE, f"{UNSTABLE} ({what})"
+        elif first.status is Status.FAILED and alone.status is not Status.FAILED:
+            return first
+        return alone
+
+    return [settle(spec) for spec in specs]
+
+
+def _run_parallel(groups: list[list[CheckSpec]], run_check: Callable[[CheckSpec], CheckResult]) -> list[CheckResult]:
+    """Run groups at the same time; the checks inside one group run one after another."""
+    return [result for results in parallel(lambda group: [run_check(spec) for spec in group], groups)
+            for result in results]
 
 
 def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool = False,
@@ -339,7 +464,9 @@ def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool
     for tier in sorted({check.tier for check in plan.checks}):
         specs = [check for check in plan.checks if check.tier == tier]
         if tier <= 1 and len(specs) > 1 and (failed_tier is None or keep_going):
-            tier_results = _run_parallel(specs, run_check)
+            tier_results = _run_parallel([[spec] for spec in specs], run_check)
+        elif tier == 2 and len(specs) > 1 and any(spec.internal in _FUZZERS for spec in specs):
+            tier_results = _run_beside_fuzzers(specs, run_check)
         else:
             tier_results = [run_check(spec) for spec in specs]
         results.extend(tier_results)
@@ -354,8 +481,7 @@ def run_plan(plan: Plan, project: Path, *, keep_going: bool = False, reuse: bool
     definite = report["status"] in (Status.PASSED.value, Status.FAILED.value, Status.NOT_APPLICABLE.value)
     if fingerprint and definite and (deadline is None or time.monotonic() < deadline):
         try:
-            (gitutil.state_dir(project) / CACHE_FILE).write_text(json.dumps(report, ensure_ascii=False),
-                                                                 encoding="utf-8")
+            gitutil.write_atomic(gitutil.state_dir(project) / CACHE_FILE, json.dumps(report))
         except OSError:
             pass
     return report

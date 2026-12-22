@@ -46,8 +46,12 @@ Hipson picks checks from what the project already uses; it never invents a toolc
    Fast change-scoped run: `--mode fast` (what the stop hook runs). Everything: `--mode deep`.
    Statuses: passed, failed, skipped, unavailable, inconclusive, not_applicable. A missing tool is never a pass;
    each pass states what it guarantees (a sampled property test is not a proof).
+   `--baseline` replays failures on the base and splits them into new, changed, inherited and uncertain.
+   Leave inherited ones alone unless the task asks for them, and mention them. The status stays failed.
 2. Fix what failed. Each failure lists file:line, the counterexample or `curl` reproduction, and a rerun command.
 3. Bug fix? Write the regression test first, then `{cmd} prove` - it must fail on the base revision and pass now.
+   `{cmd} prove --gaps` lists the parts of the change that no test notices, `{cmd} prove --gap <id> <test>` shows
+   whether a test closes one. A gap is a missing test or an unintended change, not a proven bug: decide which.
 4. `{cmd} guard` screens the diff for removed tests or assertions, skips, focus, blanket suppressions,
    weakened checker/CI config, trivial asserts and weakened specs. If a weakening is intended, add
    `hipson: allow <rule> -- <reason>` on an added line in that file; the reason is shown to reviewers.
@@ -68,12 +72,15 @@ Before calling work done run `{cmd} check`; fix failures instead of weakening ch
 """
 
 
-def _hook_entries(client: str, command: list[str]) -> dict[str, list[dict[str, Any]]]:
+def _hook_entries(client: str, command: list[str], stop_policy: str = "strict",
+                  surface_gaps: bool = False) -> dict[str, list[dict[str, Any]]]:
     base = shlex.join(command)
+    policy = "" if stop_policy == "strict" else f" --policy {stop_policy}"
+    policy += " --gaps" if surface_gaps else ""
     return {
-        "SessionStart": [{"hooks": [{"type": "command", "command": f"{base} hook session-start --client {client}",
+        "SessionStart": [{"hooks": [{"type": "command", "command": f"{base} hook session-start --client {client}{policy}",
                                      "timeout": 30}]}],
-        "Stop": [{"hooks": [{"type": "command", "command": f"{base} hook stop --client {client}",
+        "Stop": [{"hooks": [{"type": "command", "command": f"{base} hook stop --client {client}{policy}",
                              "timeout": 300}]}],
     }
 
@@ -143,6 +150,21 @@ class _Session:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
         self.changes.append(entry)
+
+    def delete(self, relative: str, action: str) -> None:
+        """Remove a file that Hipson created, and the directories this leaves empty."""
+        self.changes.append({"path": relative, "action": action})
+        if self.dry_run:
+            return
+        path = self.project / relative
+        backup = self.backup_dir / relative
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, backup)
+        path.unlink()
+        parent = path.parent
+        while parent != self.project and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
 
     def finish(self, kind: str) -> dict[str, Any]:
         manifest = {"kind": kind, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "project": str(self.project),
@@ -227,7 +249,9 @@ def _exclude_locally(session: _Session, relative: str) -> None:
 
 
 def enable(project: Path, *, clients: list[str], shared: bool = False, mcp: bool = False, agents_md: bool = False,
-           dry_run: bool = False) -> dict[str, Any]:
+           dry_run: bool = False, stop_policy: str = "strict", surface_gaps: bool = False) -> dict[str, Any]:
+    if stop_policy not in ("strict", "baseline"):
+        raise ValueError(f"unknown stop policy {stop_policy!r}")
     session = _Session(project, dry_run)
     command = [sys.executable, "-m", "hipson"]
     cmd_text = hipson_command()
@@ -242,7 +266,7 @@ def enable(project: Path, *, clients: list[str], shared: bool = False, mcp: bool
             session.notes.append("Codex runs project hooks only after you review and trust them: open Codex in this "
                                  "project and approve them with /hooks (Hipson does not change trust settings)")
         try:
-            data = _merge_hooks(_load_json(project / relative), _hook_entries(client, command))
+            data = _merge_hooks(_load_json(project / relative), _hook_entries(client, command, stop_policy, surface_gaps))
         except (ValueError, OSError) as exc:
             session.errors.append(f"{relative}: {exc}; left unchanged")
             continue
@@ -276,6 +300,7 @@ def enable(project: Path, *, clients: list[str], shared: bool = False, mcp: bool
 
 def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
     session = _Session(project, dry_run)
+    created = _created_files(project)
     for relative in (".claude/settings.local.json", ".claude/settings.json", ".codex/hooks.json"):
         path = project / relative
         if not path.exists():
@@ -285,9 +310,10 @@ def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
         except (ValueError, OSError) as exc:
             session.errors.append(f"{relative}: {exc}; left unchanged")
             continue
-        if removed:
+        if removed and not data and relative in created:
+            session.delete(relative, "delete file created by enable")
+        elif removed:
             session.write(relative, json.dumps(data, indent=2) + "\n", f"remove {removed} hook(s)")
-    created = _created_files(project)
     for relative in (".claude/skills/hipson-verify/SKILL.md", ".agents/skills/hipson-verify/SKILL.md"):
         path = project / relative
         if not path.exists():
@@ -303,16 +329,7 @@ def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
         if created[relative] != digest:
             session.notes.append(f"Hipson kept {relative} because it was edited after enable")
             continue
-        session.changes.append({"path": relative, "action": "delete skill"})
-        if not dry_run:
-            backup = session.backup_dir / relative
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, backup)
-            path.unlink()
-            parent = path.parent
-            while parent != project and parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-                parent = parent.parent
+        session.delete(relative, "delete skill")
     mcp = project / ".mcp.json"
     if mcp.exists():
         try:
@@ -320,7 +337,10 @@ def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
             servers = data.get("mcpServers")
             if isinstance(servers, dict) and "hipson-dev" in servers:
                 del servers["hipson-dev"]
-                session.write(".mcp.json", json.dumps(data, indent=2) + "\n", "remove MCP server hipson-dev")
+                if data == {"mcpServers": {}} and ".mcp.json" in created:
+                    session.delete(".mcp.json", "delete file created by enable")
+                else:
+                    session.write(".mcp.json", json.dumps(data, indent=2) + "\n", "remove MCP server hipson-dev")
         except (ValueError, OSError) as exc:
             session.errors.append(f".mcp.json: {exc}; left unchanged")
     agents = project / "AGENTS.md"
@@ -329,7 +349,10 @@ def disable(project: Path, *, dry_run: bool = False) -> dict[str, Any]:
         start, end = text.find(AGENTS_START), text.find(AGENTS_END)
         if start != -1 and end > start:
             stripped = (text[:start].rstrip("\n") + "\n" + text[end + len(AGENTS_END):].lstrip("\n")).rstrip("\n")
-            session.write("AGENTS.md", stripped + "\n" if stripped else "", "remove section")
+            if not stripped.strip() and "AGENTS.md" in created:
+                session.delete("AGENTS.md", "delete file created by enable")
+            else:
+                session.write("AGENTS.md", stripped + "\n" if stripped else "", "remove section")
     return session.finish("disable")
 
 
@@ -354,7 +377,7 @@ def _created_files(project: Path) -> dict[str, str]:
                     created[path] = change["sha256"]
                 else:
                     created.pop(path, None)
-            elif data.get("kind") == "disable" and change.get("action") == "delete skill":
+            elif data.get("kind") == "disable" and str(change.get("action")).startswith("delete "):
                 created.pop(change["path"], None)
     return created
 
