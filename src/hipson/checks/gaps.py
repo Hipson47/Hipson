@@ -69,6 +69,8 @@ class Piece:
     removed: list[str]
     mutated: str  # the whole file without this piece
     id: str = ""
+    content: str = ""  # the same for equal edits of one file, wherever they are
+    twins: int = 1
     verdict: str = "not-run"  # unnoticed | noticed | dependent | no-tests | not-run
     detail: str = ""
     tests: list[str] = field(default_factory=list)
@@ -345,15 +347,27 @@ def _drop_pieces(path: str, new: str, added_lines: dict[int, str]) -> list[Piece
 def _identify(source: str, found: list[Piece]) -> None:
     """Ids that stay the same while other code moves, and differ for the same edit made in two places."""
     try:
-        spans = [(node.lineno, node.end_lineno or node.lineno, name) for name, node in _definitions(source)]
+        spans = [(min([node.lineno, *(item.lineno for item in node.decorator_list)]), node.end_lineno or node.lineno, name)
+                 for name, node in _definitions(source)]
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         spans = []
+    lines = source.splitlines()
+
+    def digest(*parts: str) -> str:
+        return hashlib.sha256("\0".join(parts).encode("utf-8", "replace")).hexdigest()
+
     seen: Counter[str] = Counter()
     for item in sorted(found, key=lambda piece: piece.line):
+        item.content = digest(item.path, item.kind, *item.added, "\1", *item.removed)[:16]
         inside = max((span for span in spans if span[0] <= item.line <= span[1]), default=(0, 0, ""))[2]
-        text = "\0".join([item.path, item.kind, inside, *item.added, "\1", *item.removed])
-        seen[text] += 1
-        item.id = "g" + hashlib.sha256(f"{text}\0{seen[text]}".encode("utf-8", "replace")).hexdigest()[:6]
+        above = [line for line in lines[:item.line - 1] if line.strip()][-2:]
+        below = [line for line in lines[item.line - 1 + len(item.added):] if line.strip()][:2]
+        place = digest(item.content, inside, *above, "\1", *below)
+        seen[place] += 1
+        item.id = "g" + digest(place, str(seen[place]))[:6]
+    copies = Counter(item.content for item in found)
+    for item in found:
+        item.twins = copies[item.content]
 
 
 def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
@@ -366,10 +380,11 @@ def pieces(project: Path, base: str, changed: list[str]) -> list[Piece]:
         if not source.resolve().is_relative_to(project.resolve()):  # reached through a linked directory
             continue
         try:
-            new = source.read_text(encoding="utf-8")
+            new = source.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError):
             continue
         old = gitutil.show(project, base, path)
+        old = old.removeprefix("\ufeff") if old is not None else None
         before = (old or "").splitlines()
         added: dict[int, str] = {}
         unchanged = _only_renames(old or "", new)
@@ -595,11 +610,26 @@ def _report(status: Status, summary: str, base: str, found: list[Piece], started
             "pieces": [item.public() for item in found], "duration_ms": int((time.monotonic() - started) * 1000)}
 
 
+def _line_marks(lines: list[str]) -> list[str]:
+    return [hashlib.sha256(line.strip().encode("utf-8", "replace")).hexdigest()[:12] for line in lines if line.strip()]
+
+
+def _is_gone(source: str | None, stored: dict[str, Any]) -> bool:
+    """Whether a listed piece has left the file: its lines are not there any more, or those it replaced are back."""
+    if source is None:
+        return True
+    now = set(_line_marks(source.splitlines()))
+    added, removed = set(stored.get("added", [])), set(stored.get("removed", []))
+    return bool(added - now) or bool(removed and removed <= now)
+
+
 def _remember(project: Path, base: str, found: list[Piece]) -> None:
     """Keep which file each id stood for, so `--gap ID` can still answer once that piece is gone. No source text."""
     path = gitutil.state_dir(project) / STATE_FILE
     data = {"schema": SCHEMA, "base": base, "pieces": {
-        item.id: {"path": item.path, "line": item.line, "category": item.category, "kind": item.kind} for item in found}}
+        item.id: {"path": item.path, "line": item.line, "category": item.category, "kind": item.kind,
+                  "content": item.content, "twins": item.twins, "added": _line_marks(item.added),
+                  "removed": _line_marks(item.removed)} for item in found}}
     try:
         gitutil.write_atomic(path, json.dumps(data))
     except OSError:
@@ -655,7 +685,18 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
     if resolved and (refused := regression.foreign_base(project, resolved)):
         return result(Status.INCONCLUSIVE, "not-run", refused)
     changed = gitutil.changed_files(project, resolved) if resolved else []
-    live = next((item for item in pieces(project, resolved, changed) if item.id == gap), None) if resolved else None
+    current = pieces(project, resolved, changed) if resolved else []
+    live = next((item for item in current if item.id == gap), None)
+    if live is None and stored:  # the code around it changed, or it is really gone
+        alike = [item for item in current if item.content == stored.get("content")]
+        if len(alike) >= stored.get("twins", 1) == 1:
+            live = alike[0]
+        elif alike:
+            return result(Status.INCONCLUSIVE, "unknown", f"{len(alike)} like {gap} remain in {alike[0].path}, but it cannot be "
+                                                          "told whether this one does; list them again with --gaps")
+        elif not _is_gone(gitutil.read_text(project, stored["path"]), stored):
+            return result(Status.INCONCLUSIVE, "unknown", f"the code around {gap} in {stored['path']} changed; list the pieces "
+                                                          "again with --gaps")
     path = live.path if live else (stored or {}).get("path", "")
     if not path:
         return result(Status.NOT_APPLICABLE, "unknown", f"no piece {gap}; list them with `hipson prove --gaps`")

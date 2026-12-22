@@ -312,7 +312,7 @@ def _python_tests(source: str | None) -> tuple[dict[str, claims.TestClaims], cla
     if source is None:
         return {}, claims.TestClaims()
     try:
-        return claims.read(source)
+        return claims.read(source.removeprefix("\ufeff"))
     except (SyntaxError, ValueError) as exc:
         return f"not valid Python: {exc}"
     except (RecursionError, MemoryError):
@@ -345,14 +345,17 @@ class _PythonTests:
             left.subtract(Counter(claim.key for claim in test.claims))
 
         for path, name, old in self.removed:
-            same = next((test for test in fresh if test.body == old.body), None)
+            same = next((test for test in fresh if test.body == old.body and test.count >= old.count), None)
             if same is not None:  # renamed or moved
                 use(same)
                 continue
             moved = by_name.get(name)
-            if moved is not None and any(test is moved for test in fresh):  # moved to another file and edited there
-                use(moved)
-                if moved.count < old.count:
+            missing = claims.unstated(old, moved) if moved is not None else []
+            if moved is not None and any(test is moved for test in fresh) and (not missing or len(missing) < len(old.claims)):
+                use(moved)  # moved to another file and edited there
+                if missing:
+                    found.append(Finding("assert-removed", "error", path, f"`{name}` no longer states `{missing[0].text}`"[:300]))
+                elif moved.count < old.count:
                     self.lost.append((path, name, old, moved))
                 found += [Finding("assert-weakened", "error", path, f"`{name}`: {message}"[:300])
                           for _, message in claims.weakened(old, moved)]

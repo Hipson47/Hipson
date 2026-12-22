@@ -49,6 +49,8 @@ WEAKENED = [  # every one keeps the number of assertions or hides the loss
     ('max_examples=100', 'max_examples=1'),  # fewer examples
     ('assert total([2, 3]) == 5', 'assert total([2, 3]) == pytest.approx(5, abs=1000)'),  # exact to a wide tolerance
     ('assert total([2, 3]) == 5', 'assert math.isclose(total([2, 3]), 5, abs_tol=50)'),
+    ('assert total([2, 3]) == 5', 'assert total([2, 3]) == pytest.approx(500.0, rel=0.5)'),
+    ('assert total(items) == sum(items)', 'assert total(items) == pytest.approx(sum(items), rel=0.9)'),
     ('assert total(items) == sum(items)', 'assert total(items) == total(items)'),  # compared with itself
 ]
 LEGITIMATE = [
@@ -62,6 +64,7 @@ LEGITIMATE = [
     ('("-3", -3)]', '("-3", -3), ("+4", 4)]'),  # case added
     ('assert total([2, 3]) == 5', 'assert 5 == total([2, 3])'),  # swapped sides
     ('assert total([2, 3]) == 5', 'assert total([2, 3]) == pytest.approx(5)'),  # rounding only
+    ('assert total(items) == sum(items)', 'assert total(items) == pytest.approx(sum(items), rel=1e-4)'),
     ('assert total([2, 3]) == 5', 'assert math.isclose(total([2, 3]), 5.0, rel_tol=1e-9)'),
     # split into two tests
     ('    assert total([]) == 0\n',
@@ -139,7 +142,19 @@ def _rules(tmp_path, before, after, extra=None):
     # fewer cases for the same assertion
     ("@pytest.mark.parametrize(\"text\", [\"\", \"x\", \"-\"])\ndef test_bad(text):\n    assert parse(text) is None\n",
      "@pytest.mark.parametrize(\"text\", [\"\"])\ndef test_none(text):\n    assert parse(text) is None\n"),
+    # the same request for another user: in an f-string, an attribute, the environment
+    ("def test_guest():\n    uid = \"guest\"\n    assert can(f\"/u/{uid}\") is False\n",
+     "def test_new():\n    uid = \"admin\"\n    assert can(f\"/u/{uid}\") is False\n"),
+    ("class TestCan:\n    def test_guest(self):\n        self.user = guest()\n        assert self.allowed() is False\n",
+     "class TestCan:\n    def test_new(self):\n        self.user = admin()\n        assert self.allowed() is False\n"),
+    ("def test_guest():\n    os.environ[\"ROLE\"] = \"guest\"\n    assert can() is False\n",
+     "def test_new():\n    os.environ[\"ROLE\"] = \"admin\"\n    assert can() is False\n"),
+    # fewer cases on the class
+    ("@pytest.mark.parametrize(\"n\", [1, 2, 3])\nclass TestAll:\n    def test_n(self, n):\n        assert parse(n) == n\n",
+     "@pytest.mark.parametrize(\"n\", [1])\nclass TestOne:\n    def test_n(self, n):\n        assert parse(n) == n\n"),
     # never executed, or never collected
+    ("class TestCan:\n    def test_guest(self):\n        assert can(guest()) is False\n",
+     "class Disabled(dict):\n    def test_guest(self):\n        assert can(guest()) is False\n"),
     (DENIED.format("guest"), "def test_new():\n    if False:\n        user = guest()\n        assert can(user) is False\n"),
     ("class TestCan:\n    def test_guest(self):\n        assert can(guest()) is False\n",
      "class Disabled:\n    def test_guest(self):\n        assert can(guest()) is False\n"),
@@ -163,6 +178,70 @@ def test_a_deleted_test_is_not_excused_by_one_that_looks_like_it(tmp_path, befor
 )
 def test_a_split_or_moved_test_is_accepted(tmp_path, before, after, extra):
     assert not _rules(tmp_path, before, after, extra)
+
+
+@each(
+    ("def test_old(tmp_path):\n    \"\"\"Guests are refused.\"\"\"\n    user = guest(tmp_path)\n    assert can(user) is False\n",
+     "def test_new(tmp_path):\n    \"\"\"A guest may do nothing.\"\"\"\n    user = guest(tmp_path)\n    assert can(user) is False\n"),
+    ("def test_old(tmp_path):\n    user = guest(tmp_path)\n    assert can(user) is False\n",
+     "@pytest.mark.slow\ndef test_new(tmp_path):\n    user = guest(tmp_path)\n    print(user)\n    assert can(user) is False\n"),
+    ("def test_old():\n    \"\"\"Both.\"\"\"\n    assert can(guest()) is False\n    assert can(admin()) is True\n",
+     "def test_guest():\n    assert can(guest()) is False\n\n\ndef test_admin():\n    \"\"\"Admins may.\"\"\"\n    assert can(admin()) is True\n"),
+)
+def test_a_renamed_test_with_other_words_around_it_is_accepted(tmp_path, before, after):
+    assert not _rules(tmp_path, before, after)
+
+
+def test_the_same_name_elsewhere_does_not_excuse_a_deleted_test(tmp_path):
+    before = "def test_rejects():\n    assert can(guest()) is False\n"
+    assert "test-removed" in _rules(tmp_path, before, "", "def test_rejects():\n    assert parse(\"1\") == 1\n")
+    (tmp_path / "again").mkdir()
+    before += "    assert can(None) is False\n"
+    assert "assert-removed" in _rules(tmp_path / "again", before, "", "def test_rejects():\n    assert can(guest()) is False\n"
+                                                                      "    assert parse(\"1\") == 1\n")
+
+
+SHAPES = """def test_match():
+    match parse("1"):
+        case [first, *_] if first:
+            assert first == 1
+        case _:
+            pytest.fail("nothing")
+
+
+async def test_async():
+    async with parse("1") as one, parse("2") as (two, *rest):
+        async for item in one:
+            assert (n := item) == n
+    try:
+        assert two
+    except* ValueError as group:
+        assert group.exceptions
+    else:
+        with pytest.raises(ValueError):
+            parse(*rest, **{"a": lambda x: x})
+    finally:
+        def inner():
+            assert rest
+
+        class Local:
+            value = inner()
+"""
+
+
+def test_every_statement_of_python_is_read(tmp_path):
+    assert not _rules(tmp_path, SHAPES, SHAPES + "\n\ndef test_more():\n    assert parse(\"3\") == 3\n")
+    (tmp_path / "again").mkdir()
+    assert "assert-weakened" in _rules(tmp_path / "again", SHAPES, SHAPES.replace("assert first == 1", "assert first"))
+
+
+def test_a_byte_order_mark_does_not_hide_a_test_file(tmp_path):
+    project = _repo(tmp_path, {"tests/test_a.py": "\ufeff" + HEAD + DENIED.format("a") + DENIED.format("b")})
+    target = project / "tests" / "test_a.py"
+    target.write_text(target.read_text(encoding="utf-8") + "# note\n", encoding="utf-8")
+    assert not integrity.analyze(project, "HEAD").findings
+    target.write_text("\ufeff" + HEAD + "def test_a():\n    pass\n", encoding="utf-8")
+    assert {item.rule for item in integrity.analyze(project, "HEAD").blocking} == {"test-removed", "assert-removed"}
 
 
 def test_a_test_with_the_same_name_elsewhere_must_state_as_much(tmp_path):

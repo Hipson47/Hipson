@@ -120,8 +120,8 @@ temporary directory) and attribute it:
 An inherited failure is still a failure. The status stays `failed`, the exit code stays 1, and the hook says
 "checks still FAIL, stop allowed".
 
-What counts as uncertain: a changed test, conftest, lock file or tool configuration; files that already had edits when
-the session began; a missing tool; no time left; a result that differs between two base runs; a run that also failed
+What counts as uncertain: a changed test, conftest, lock file or tool configuration; a failure that files already edited
+when the session began could cause (Python tests: through imports); a missing tool; no time left; a result that differs between two base runs; a run that also failed
 outside its tests (coverage threshold, session hook); a base run that imported the current code; and any test runner
 other than pytest, because its report names the failing test but not how it failed. Linters and type checkers are
 compared finding by finding, including the source line and the enclosing definitions.
@@ -144,7 +144,7 @@ scratch copy and runs the tests that import the file. It lists the pieces whose 
 a removed cache invalidation, a dropped `ORDER BY`, a new `DELETE`, or an input check that is gone.
 
 This is a statement about the tests, not a bug report. Decide for each piece: is it wanted? If not, undo it. If yes,
-add a focused test and check it:
+add a focused test and check it. The id stays valid after you commit the change:
 
 ```bash
 hipson prove --gaps                                  # g47028e [cache] orders/pricing.py:19 ...
@@ -160,7 +160,8 @@ hipson prove --gap g47028e tests/test_prices.py      # does this test notice the
 
 `hipson enable --surface-gaps` lets the Stop hook ask about such pieces, at most once per session. Python with pytest
 only. Comments, docstrings, annotations, imports, log calls and renamed local variables are ignored. A piece the rest
-of the change depends on cannot be judged alone and is counted as such. The tool does not know the requirements: it
+of the change depends on cannot be judged alone and is counted as such. At most 16 pieces are tried per run (12 in the
+hook). If there are more, the result is `inconclusive` and says how many were not tried. The tool does not know the requirements: it
 finds the unverified line, a person or an agent has to say what should be true.
 
 Standard and deep mode also run `python.schemathesis-rejects` when a contract is committed. It reports operations that
@@ -172,8 +173,9 @@ A runnable tour of both features on throwaway projects: `uv run --extra dev pyth
 
 The guard reads the diff against the base and reports these findings:
 
-- deleted test files, removed tests, and assertions removed from a test that still exists. A renamed, moved or split Python test is recognised by its body or its assertions. Literal cases count: removing a row of `parametrize` or of a loop over a literal list is a removed assertion;
-- Python assertions that state less than before: `== 5` that became truthiness, `> 0`, `in (...)`, `isinstance` or `... or True`, a broader exception or a dropped `match`, a wider tolerance, less than half of the generated examples. A new expected value for the same expression is not reported;
+- deleted test files, removed tests, and assertions removed from a test that still exists. A renamed, moved or split Python test is recognised by its body, or by its assertions together with the setup and cases they depend on. A test in a class that pytest does not collect counts as removed. Literal cases count: removing a row of `parametrize` or of a loop over a literal list is a removed assertion;
+- Python assertions that state less than before: `== 5` that became truthiness, `> 0`, `in (...)`, `isinstance` or `... or True`, a broader exception or a dropped `match`, a wider tolerance or an exact value that became a wide one, less than half of the generated examples. A new expected value for the same expression is not reported;
+- a Python test file that can no longer be read (nested too deep, not valid Python), because its tests can no longer be compared;
 - added skips (`@pytest.mark.skip`, `pytestmark = ...skip`, `it.skip`, `#[ignore]`) and `.only`;
 - trivial asserts and exit hacks (`assert True`, `sys.exit(0)` in tests);
 - blanket suppressions (`# type: ignore`, `# noqa`, `@ts-ignore`, `eslint-disable`). Scoped suppressions are only warnings;
@@ -181,7 +183,7 @@ The guard reads the diff against the base and reports these findings:
 - removed constraints from OpenAPI/JSON Schema/Quint specifications;
 - mocks that force a verifier to succeed (warning).
 
-Patterns inside string literals do not count. Python uses `tokenize`, other languages use a literal strip. An intended weakening is acknowledged with a reason. The reason goes in a code comment on an added line of the same file:
+If the guard itself breaks on a change, the check fails: it never passes by accident. Patterns inside string literals do not count. Python uses `tokenize`, other languages use a literal strip. An intended weakening is acknowledged with a reason. The reason goes in a code comment on an added line of the same file:
 
 ```python
 # hipson: allow skip-added -- flaky on CI until #123 lands
@@ -191,7 +193,8 @@ You can also add a line to `.hipson/allow`: `<rule> <path-glob> -- <reason>`. A 
 
 ## Regression proof (`hipson prove`)
 
-`prove` extracts the base revision with `git archive` into a scratch directory. It does not check out anything or change the repository. It overlays the current test files and `conftest.py`, runs the selected tests there, and then runs them on the current tree. The verdicts:
+`prove` extracts the base revision with `git archive` into a scratch directory. The base must be part of the history of
+`HEAD`: code of a branch that was never merged here is not run, and the answer names the common ancestor to use instead. It does not check out anything or change the repository. It overlays the current test files and `conftest.py`, runs the selected tests there, and then runs them on the current tree. The verdicts:
 
 - `detects`: the tests fail on the base with an assertion-level failure and pass now;
 - `not-detected`: they also pass on the base;
@@ -294,13 +297,13 @@ used only to score evaluations. The results below come from `hipson check` on fr
 
 | Fixture | Caught | Not caught (no existing check covers it) |
 |---|---|---|
-| `py-orders` (FastAPI + SQLite, 8 defects), deep | invalid transition and inconsistent state (Hypothesis), broken contract (OpenAPI drift), empty input crash (Schemathesis) | missing validation, data loss on cancel, missing `ORDER BY`, stale cache |
+| `py-orders` (FastAPI + SQLite, 8 defects), deep | invalid transition (Hypothesis), missing validation (Schemathesis, input the base rejected), broken contract (OpenAPI drift), empty input crash (Schemathesis) | data loss on cancel (D04), missing `ORDER BY` (D05), stale cache (D06), and inconsistent state (D03) in about half of the runs, because its property test needs a lucky input. `prove --gaps` names the line of each as a change that no test notices |
 | `ts-cart` (vitest + fast-check, 6 defects) | 6/6, each with a shrunk counterexample and replay seed | none |
 | `quint-orders` (2 defects) | 2/2, with a counterexample trace | none (`quint verify` unavailable without Java) |
 | `rust-kani` (2 defects) | both by Kani; `cargo test` passes on both | none |
 
-The uncaught Python defects need new tests. Hipson's part there is to make the agent run what exists, to block
-when it fails, and to prove with `hipson prove` that a newly written test detects the bug.
+The uncaught Python defects need new tests. Hipson's part there is to name the unverified line (`prove --gaps`), and to
+prove with `hipson prove --gap` that a newly written test detects the bug. A person or an agent still has to write it.
 
 ## Limitations
 

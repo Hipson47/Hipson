@@ -14,11 +14,13 @@ from dataclasses import dataclass, field, replace
 _EQUAL_CALLS = re.compile(r"^assert(Is|Equals?|AlmostEquals?|(List|Dict|Set|Tuple|Count|MultiLine|Sequence)Equal)$")
 _RAISES = {"raises", "warns", "assertRaises", "assertRaisesRegex", "assertWarns", "assertWarnsRegex"}
 _ASSERT_CALLS = re.compile(r"^(assert\w*|fail\w*)$")
+_TEST_BASE = re.compile(r"test|case", re.IGNORECASE)  # an imported base class is judged by its name
 _BROAD = {"Exception", "BaseException", "Warning"}
 _PARTIAL = {"len", "type", "bool", "str", "repr", "set"}  # `len(x) == 2` says less than `x == [1, 2]`
 _TOLERANCE = {"abs", "rel", "abs_tol", "rel_tol", "delta", "atol", "rtol"}
 _CLOSE_CALLS = {"isclose", "allclose", "assert_allclose"}  # `math.isclose(x, 0.3)` pins x like `x == approx(0.3)`
 _ROUNDING = 1e-6  # tolerances up to this only absorb floating-point rounding
+_NO_EFFECT = re.compile(r"^(print|pprint|(self\.)?_?(log|logger|logging)\.\w+|warnings\.warn)$")
 DEFAULT_EXAMPLES = 100
 
 
@@ -70,26 +72,40 @@ def _tolerance(node: ast.AST) -> float | None:
     found = []
     for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)):
         found += [_number(word.value) for word in call.keywords if word.arg in _TOLERANCE]
-        places = [word.value for word in call.keywords if word.arg == "places"]
-        places += call.args[2:3] if _name(call.func).startswith("assertAlmostEqual") else []
-        found += [10.0 ** -min(max(number, 0), 300) for item in places if (number := _number(item)) is not None]
+        found += [10.0 ** -places for places in _places(call)]
     return max((value for value in found if value is not None), default=None)
 
 
-def _is_loose(node: ast.AST, tolerance: float | None) -> bool:
-    """Whether a tolerance is more than rounding: over 1% of the expected number, or anything beside a whole one."""
-    if tolerance is None or tolerance <= _ROUNDING:
-        return False
-    expected = [abs(item.value) for item in ast.walk(node) if isinstance(item, ast.Constant) and isinstance(item.value, float)
-                and item.value != tolerance]
-    return not expected or tolerance > 0.01 * max(1.0, *expected)
+def _is_loose(node: ast.AST) -> bool:
+    """Whether a tolerance is more than rounding: over 1%, or enough to confuse two whole numbers."""
+    for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)):
+        sides = call.args[:1] if _name(call.func) == "approx" else call.args[:2]
+        numbers = [item.value for side in sides if _constant(side) for item in ast.walk(side)
+                   if isinstance(item, ast.Constant) and isinstance(item.value, (int, float))]
+        size = max((abs(number) for number in numbers if abs(number) <= 1e300), default=0)
+        limit = max(0.01 * size, _ROUNDING) if size else 0.01
+        if numbers and all(isinstance(number, int) for number in numbers):
+            limit = min(limit, 0.49)
+        for word in call.keywords:
+            value = _number(word.value) if word.arg in _TOLERANCE else None
+            if value is not None and value > (0.01 if (word.arg or "").startswith("r") else limit):
+                return True
+        if any(10.0 ** -places > limit for places in _places(call)):
+            return True
+    return False
+
+
+def _places(call: ast.Call) -> list[float]:
+    """Decimal places of `assertAlmostEqual(a, b, 3)` or `places=3`."""
+    found = [word.value for word in call.keywords if word.arg == "places"]
+    found += call.args[2:3] if _name(call.func).startswith("assertAlmostEqual") else []
+    return [min(max(number, 0), 300) for item in found if (number := _number(item)) is not None]
 
 
 def _pin(node: ast.AST, line: int, sides: list[ast.expr]) -> Claim:
     texts = {ast.unparse(side) for side in sides}
     pinned = frozenset(ast.unparse(side) for side in sides if not _constant(side)) if len(texts) > 1 else frozenset()
-    tolerance = _tolerance(node)
-    return Claim(ast.unparse(node), line, pinned, _parts(node), tolerance=tolerance, loose=_is_loose(node, tolerance))
+    return Claim(ast.unparse(node), line, pinned, _parts(node), tolerance=_tolerance(node), loose=_is_loose(node))
 
 
 def _expression(node: ast.expr, line: int) -> Iterator[Claim]:
@@ -127,19 +143,70 @@ def _length(node: ast.expr, constants: dict[str, int]) -> int:
     return constants.get(node.id, 1) if isinstance(node, ast.Name) else 1
 
 
-def _header(node: ast.stmt) -> str:
-    """A statement without the statements inside it."""
+def _header(node: ast.stmt) -> tuple[str, list[ast.AST]]:
+    """A statement without the statements inside it, and the expressions in it."""
+    parts: list[ast.AST] = [node]
     if isinstance(node, (ast.For, ast.AsyncFor)):
-        return f"for {ast.unparse(node.target)} in {ast.unparse(node.iter)}"
-    if isinstance(node, (ast.With, ast.AsyncWith)):
-        return "with " + ", ".join(ast.unparse(item) for item in node.items)
-    if isinstance(node, (ast.If, ast.While)):
-        return f"{type(node).__name__.lower()} {ast.unparse(node.test)}"
-    return type(node).__name__ if hasattr(node, "body") else ast.unparse(node)
+        parts = [node.target, node.iter]
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        parts = list(node.items)
+    elif isinstance(node, (ast.If, ast.While)):
+        parts = [node.test]
+    elif isinstance(node, ast.Match):
+        parts = [node.subject]
+    elif hasattr(node, "body"):  # try, and definitions inside the test
+        parts = []
+    else:
+        return ast.unparse(node), parts
+    return " ".join([type(node).__name__, *(ast.unparse(item) for item in parts)]), parts
 
 
-def _names(text: str) -> set[str]:
-    return set(re.findall(r"[^\W\d]\w*", re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "", text)))
+def _blocks(node: ast.stmt) -> Iterator[tuple[str, list[ast.stmt]]]:
+    """The lists of statements inside a statement, each with what decides whether it runs."""
+    header = _header(node)[0]
+    for name in ("body", "orelse", "finalbody"):
+        if inner := getattr(node, name, []):
+            yield header if name == "body" else f"{header} {name}", inner
+    for handler in getattr(node, "handlers", []):
+        yield f"except {ast.unparse(handler.type) if handler.type else ''}", handler.body
+    for case in getattr(node, "cases", []):
+        yield f"{header} case {ast.unparse(case.pattern)} if {ast.unparse(case.guard) if case.guard else ''}", case.body
+
+
+def _names(nodes: list[ast.AST]) -> set[str]:
+    """Variables an expression mentions. An attribute of the test object counts as a variable of its own: `self.user`."""
+    found = set()
+    for item in (item for node in nodes for item in ast.walk(node)):
+        if isinstance(item, ast.Name) and item.id not in ("self", "cls"):
+            found.add(item.id)
+        elif isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name) and item.value.id in ("self", "cls"):
+            if not _ASSERT_CALLS.match(item.attr):
+                found.add(f"self.{item.attr}")
+    return found
+
+
+def _assigned(node: ast.AST) -> set[str]:
+    """Variables a test sets itself. Changing `config.mode` or `os.environ[...]` does not make those its own."""
+    stored = [item for item in ast.walk(node) if isinstance(getattr(item, "ctx", None), ast.Store)]
+    return {item.id for item in stored if isinstance(item, ast.Name)} | {
+        f"self.{item.attr}" for item in stored if isinstance(item, ast.Attribute) and isinstance(item.value, ast.Name)
+        and item.value.id in ("self", "cls")}
+
+
+def _reaches_everything(node: ast.stmt, assigned: set[str]) -> bool:
+    """`monkeypatch.setattr(...)`, `reset()`, `os.environ["ROLE"] = "admin"`: may matter to a claim that does not name them."""
+    if isinstance(node, ast.Expr):
+        call = node.value.value if isinstance(node.value, ast.Await) else node.value
+        return isinstance(call, ast.Call) and not _NO_EFFECT.match(ast.unparse(call.func)) and not _names([node]) & assigned
+    targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
+    return isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)) and any(
+        isinstance(target, (ast.Attribute, ast.Subscript)) and not _names([target]) & assigned for target in targets)
+
+
+def _decides_cases(mark: ast.expr) -> bool:
+    """False for a plain label such as `@pytest.mark.slow`."""
+    name = ast.unparse(mark.func if isinstance(mark, ast.Call) else mark)
+    return ".mark." not in f".{name}" or name.endswith((".parametrize", ".usefixtures"))
 
 
 def _keys(node: ast.FunctionDef | ast.AsyncFunctionDef, marks: list[ast.expr],
@@ -151,38 +218,42 @@ def _keys(node: ast.FunctionDef | ast.AsyncFunctionDef, marks: list[ast.expr],
     """
     arguments = node.args
     parameters = {item.arg for item in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]} - {"self", "cls"}
-    assigned = {item.id for item in ast.walk(node) if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store)}
+    assigned = _assigned(node)
+    own = {name for name in assigned if name.startswith("self.")}
     order: list[tuple[ast.stmt, str, set[str]]] = []
-    around: dict[int, tuple[str, ...]] = {}
-    before: dict[int, int] = {}
+    around: dict[int, tuple[int, tuple[str, ...], set[str]]] = {}  # statements before, conditions, names in those
 
-    def flatten(statements: list[ast.stmt], outer: tuple[str, ...]) -> None:
+    def flatten(statements: list[ast.stmt], outer: tuple[str, ...], used: set[str]) -> None:
         for item in statements:
-            header = _header(item)
-            around[id(item)], before[id(item)] = outer, len(order)
-            order.append((item, header, _names(header)))
-            for name in ("body", "handlers", "orelse", "finalbody"):
-                inner = getattr(item, name, [])
-                for handler in [part for part in inner if isinstance(part, ast.ExceptHandler)]:
-                    flatten(handler.body, (*outer, "except " + (ast.unparse(handler.type) if handler.type else "")))
-                flatten([part for part in inner if isinstance(part, ast.stmt)], (*outer, header))
+            text, parts = _header(item)
+            names = _names(parts)
+            around[id(item)] = (len(order), outer, used)
+            order.append((item, text, names))
+            for condition, inner in _blocks(item):
+                flatten(inner, (*outer, condition), used | names)
 
-    flatten(node.body, ())
-    decorators = [ast.unparse(item) for item in [*marks, *node.decorator_list]]
+    flatten(node.body, (), set())
+    local = assigned | parameters
+    decorators = [ast.unparse(item) for item in [*marks, *node.decorator_list] if _decides_cases(item)]
     keyed = []
     for claim, owner in found:
-        text = ast.unparse(owner) if claim.raises and isinstance(owner, (ast.With, ast.AsyncWith)) else claim.text
-        needed = _names(" ".join([text, *around[id(owner)]])) & (assigned | parameters)
-        about = []
-        for item, header, names in reversed(order[:before[id(owner)]]):
-            if isinstance(item, ast.Assert):
+        whole = bool(claim.raises) and isinstance(owner, (ast.With, ast.AsyncWith))
+        text = ast.unparse(owner) if whole else claim.text
+        earlier, conditions, used = around.get(id(owner), (0, (), set()))
+        mentioned = _names([owner] if whole else _header(owner)[1]) | used
+        if any(name.startswith("self.") and name not in own for name in mentioned):  # a helper method may read any of them
+            mentioned |= own
+        needed, about = mentioned & local, []
+        for item, header, names in reversed(order[:earlier]):
+            if isinstance(item, ast.Assert) or (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)):
                 continue
-            # a call that names no variable of its own (`monkeypatch.setattr(...)`, `reset()`) may matter to any claim
-            if names & needed or (isinstance(item, ast.Expr) and not names & assigned):
-                needed |= names & (assigned | parameters)
+            printed = isinstance(item, ast.Expr) and isinstance(item.value, ast.Call) and _NO_EFFECT.match(
+                ast.unparse(item.value.func))
+            if not printed and (names & needed or _reaches_everything(item, assigned)):
+                needed |= names & local
                 about.append(header)
         cases = decorators if needed & parameters else []
-        keyed.append(replace(claim, key="\0".join([*cases, *reversed(about), *around[id(owner)], text])))
+        keyed.append(replace(claim, key="\0".join([*cases, *reversed(about), *conditions, text])))
     return keyed
 
 
@@ -214,7 +285,9 @@ def _test(node: ast.FunctionDef | ast.AsyncFunctionDef, constants: dict[str, int
         elif isinstance(mark, ast.Call) and _name(mark.func) == "settings":
             limit = next((_number(word.value) for word in mark.keywords if word.arg == "max_examples"), None)
             examples = int(min(limit, 1e9)) if limit is not None and limit >= 0 else examples
-    result = TestClaims(examples=examples, body="\n".join(ast.unparse(item) for item in [*node.decorator_list, node.args, *node.body]))
+    documented = isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)
+    result = TestClaims(examples=examples, body="\n".join(
+        ast.unparse(item) for item in [*node.decorator_list, node.args, *node.body[documented:]]))
     owners: list[ast.stmt] = []
     for statement in node.body:
         _collect(statement, times, constants, result, None, owners)
@@ -222,11 +295,17 @@ def _test(node: ast.FunctionDef | ast.AsyncFunctionDef, constants: dict[str, int
     return result
 
 
-def _is_collected(node: ast.ClassDef) -> bool:
-    """pytest runs methods of `Test*` classes and of unittest cases, which have a base class."""
-    off = any(isinstance(item, ast.Assign) and isinstance(item.value, ast.Constant) and not item.value.value
-              and any(isinstance(target, ast.Name) and target.id == "__test__" for target in item.targets) for item in node.body)
-    return not off and (node.name.startswith("Test") or any(ast.unparse(base) != "object" for base in node.bases))
+def _is_collected(node: ast.ClassDef, classes: dict[str, ast.ClassDef], depth: int = 0) -> bool:
+    """pytest runs methods of `Test*` classes and of unittest cases. Other bases are followed inside the file."""
+    for item in node.body:
+        if isinstance(item, ast.Assign) and isinstance(item.value, ast.Constant) and not item.value.value and any(
+                isinstance(target, ast.Name) and target.id == "__test__" for target in item.targets):
+            return False
+    if node.name.startswith("Test"):
+        return True
+    bases = [ast.unparse(base) for base in node.bases]
+    return any(_is_collected(classes[base], classes, depth + 1) if base in classes and depth < 9 and classes[base] is not node
+               else bool(_TEST_BASE.search(base)) for base in bases)
 
 
 def read(source: str) -> tuple[dict[str, TestClaims], TestClaims]:
@@ -237,12 +316,13 @@ def read(source: str) -> tuple[dict[str, TestClaims], TestClaims]:
     tree = ast.parse(source)
     constants = {target.id: _length(item.value, {}) for item in tree.body if isinstance(item, ast.Assign)
                  for target in item.targets if isinstance(target, ast.Name)}
+    classes = {item.name: item for item in ast.walk(tree) if isinstance(item, ast.ClassDef)}
     tests: dict[str, TestClaims] = {}
     other = TestClaims()
 
     def visit(node: ast.AST, prefix: str, marks: list[ast.expr]) -> None:
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.ClassDef) and _is_collected(child):
+            if isinstance(child, ast.ClassDef) and _is_collected(child, classes):
                 visit(child, f"{prefix}{child.name}.", [*marks, *child.decorator_list])
             elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
                 tests[prefix + child.name] = _test(child, constants, marks)
@@ -286,3 +366,11 @@ def weakened(before: TestClaims, after: TestClaims) -> list[tuple[int, str]]:
     if after.examples * 2 < before.examples:
         found.setdefault(0, f"generated examples went from {before.examples} to {after.examples}")
     return [(line, text) for line, text in sorted(found.items())]
+
+
+def unstated(before: TestClaims, after: TestClaims) -> list[Claim]:
+    """Claims of `before` about something that `after` does not mention."""
+    texts, parts = {claim.text for claim in after.claims}, {part for claim in after.claims for part in claim.parts}
+    raises = any(claim.raises for claim in after.claims)
+    return [claim for claim in before.claims if claim.text not in texts and not (
+        raises if claim.raises else (claim.pinned or claim.parts) & parts)]

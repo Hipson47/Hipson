@@ -130,7 +130,7 @@ def read_text(project: Path, path: str) -> str | None:
     target = project / path
     if not is_inside(project, path) or not target.is_file():
         return None
-    return target.read_text(encoding="utf-8", errors="replace")
+    return target.read_text(encoding="utf-8-sig", errors="replace")
 
 
 def is_ancestor(project: Path, ref: str) -> bool:

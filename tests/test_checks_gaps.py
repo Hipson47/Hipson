@@ -353,6 +353,28 @@ def test_the_same_edit_in_two_places_has_two_ids_and_a_commit_does_not_resolve_i
 
 
 @_project_python
+def test_an_id_never_moves_to_another_piece(tmp_path):
+    source = "def save(db):\n    db.add(1)\n    db.add(2)\n    db.close()\n    db.add(3)\n    return db\n"
+    project = _repo(tmp_path, {**GREEN, "shop/saves.py": source, "tests/test_saves.py": "from shop.saves import save\n"})
+    target = project / "shop" / "saves.py"
+
+    def listed(text):
+        target.write_text(text, encoding="utf-8")
+        return {item["line"]: item["id"] for item in gaps.find(project)["pieces"]}
+
+    first = source.replace("db.add(1)\n", "db.add(1)\n    db.commit()\n")
+    both = listed(first.replace("db.add(3)\n", "db.add(3)\n    db.commit()\n"))
+    second = listed(source.replace("db.add(3)\n", "db.add(3)\n    db.commit()\n"))
+    assert list(second.values()) == [both[7]] and both[3] != both[7]
+    # other code of the function changed: the piece is still found; its neighbour changed: nobody calls it resolved
+    only = listed(first)
+    target.write_text(first.replace("db.close()", "db.close(1)"), encoding="utf-8")
+    assert gaps.prove_gap(project, only[3], ["tests/test_saves.py"])["verdict"] not in ("resolved", "unknown")
+    target.write_text(first.replace("db.add(2)", "db.add(20)"), encoding="utf-8")
+    assert "changed; list the pieces again" in gaps.prove_gap(project, only[3], ["tests/test_saves.py"])["summary"]
+
+
+@_project_python
 def test_code_of_a_branch_that_was_never_merged_is_not_run(tmp_path):
     project = _repo(tmp_path, GREEN)
     marker = tmp_path / "marker"

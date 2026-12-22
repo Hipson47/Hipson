@@ -13,7 +13,7 @@ from unittest import SkipTest
 from unittest.mock import patch
 
 from hipson.checks import baseline, cli, gitutil, hooks, parsers, runner, toolchain
-from hipson.checks.model import CheckResult, CheckSpec, Status
+from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status
 from tests.support import each
 from tests.test_checks import _commit, _git, _repo
 
@@ -588,6 +588,18 @@ def test_a_test_that_is_unstable_because_of_shared_state_is_not_a_slow_test(tmp_
     _edit(project, "shop/stock.py", "code.upper()", "code.upper()  # tidy")
     answer = _hook(project, "stop")
     assert answer["decision"] == "block" and "test_shared" in answer["reason"], answer
+
+
+@each(("hypothesis.errors.Flaky: Hypothesis test_x(a=1) produces unreliable results", "", False),
+      ("hypothesis.errors.FlakyFailure: Hyp...", "FlakyFailure: Hypothesis test_x(a=1) produces unreliable results", False),
+      ("hypothesis.errors.FlakyFailure: Unr...", "FlakyFailure: Unreliable test timings! On an initial run", True),
+      ("hypothesis.errors.DeadlineExceeded: Test took 400ms", "", True))
+def test_only_a_time_limit_counts_as_slow(_tmp_path, message, tail, slow):
+    found = [Diagnostic(tool="pytest", node="tests/test_x.py::test_x", message=f"failed test_x: {message}")]
+    result = CheckResult(id="python.pytest", kind="tests", status=Status.FAILED, summary="", diagnostics=found, tail=tail)
+    assert baseline._only_timed(result, "tests/test_x.py::test_x") is slow
+    found.append(Diagnostic(tool="pytest", node="tests/test_x.py::test_x", message="error test_x: RuntimeError: closed"))
+    assert not baseline._only_timed(result, "tests/test_x.py::test_x")
 
 
 @_project_python
