@@ -41,6 +41,8 @@ from hipson.redaction import redact_text
 SCHEMA = "hipson.gaps/1"
 STATE_FILE = "gaps.json"
 MAX_PIECES = 16
+MAX_MEMORY = 4 * 2 ** 30  # bytes for one trial; the tests also run with it in an unchanged copy
+HANG_SECONDS = 10.0  # tests that take this long and five times as long as with the piece are stopped: they noticed
 MAX_COPY_FILES = 20_000
 VALIDATION, PERSISTENCE, ORDERING, CACHE, LOGIC = "validation", "persistence", "ordering", "cache", "logic"
 
@@ -416,6 +418,7 @@ class _Copies:
         self.scratch = Path(tempfile.mkdtemp(prefix="hipson-gaps-")).resolve()
         self.free: SimpleQueue[Path] = SimpleQueue()
         self.files: dict[Path, dict[str, tuple[int, int]]] = {}
+        self.memory = 0
         try:
             names = [name for name in list_files(project)[0]
                      if (project / name).is_file() and not (project / name).is_symlink()]
@@ -462,6 +465,8 @@ class _Copies:
             argv, env = regression.command(component, self.project, tree, tests)
             argv.insert(argv.index("pytest") + 1, "-x" if first_failure else "--maxfail=0")
             env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(tree.parent / "hypothesis")
+            if self.memory:
+                env["HIPSON_PROBE_MEMORY"] = str(self.memory)
             return regression.run(argv, tree / component.root, env, timeout=timeout)
         finally:
             shutil.rmtree(tree.parent / "hypothesis", ignore_errors=True)
@@ -531,27 +536,42 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
     except (OSError, RuntimeError) as exc:
         return f"the tree could not be copied: {exc}"
     try:
+        copies.memory = MAX_MEMORY
         foreign: list[str] = []
         failing: dict[str, list[tuple[Piece, str]]] = {root: [] for root in components}
 
-        def attempt(item: Piece, component: Component, tests: list[str]) -> regression.Run:
-            change = (item.path, item.mutated)
-            run = copies.run(component, tests, change, max(1.0, deadline - time.monotonic()))
-            if run.code and _only_timing(run):  # a slow moment is not a test that notices the change
-                run = copies.run(component, tests, change, max(1.0, deadline - time.monotonic()))
-            return run
+        usual: dict[tuple[str, ...], float] = {}  # seconds the tests take in an unchanged copy
+
+        def attempt(item: Piece, component: Component, tests: list[str]) -> tuple[regression.Run, bool]:
+            """The run without the piece, and whether it hangs: undoing the line that ends a loop never finishes."""
+            key, change = (component.root, *tests), (item.path, item.mutated)
+            for _ in range(2):
+                left, limit = max(1.0, deadline - time.monotonic()), max(HANG_SECONDS, 5 * usual.get(key, 0.0))
+                run = copies.run(component, tests, change, min(left, limit))
+                if run.timed_out and left > limit:
+                    if key not in usual:
+                        begun = time.monotonic()
+                        copies.run(component, tests, None, max(1.0, deadline - begun))
+                        usual[key] = time.monotonic() - begun
+                    if 5 * usual[key] <= limit:
+                        return run, True
+                elif not run.code or not _only_timing(run):  # a slow moment is not a test that notices the change
+                    break
+            return run, False
 
         def judge(job: tuple[Piece, Component, list[str]]) -> None:
             item, component, tests = job
             if deadline - time.monotonic() <= 1:
                 item.detail = "no time left"
                 return
-            run = attempt(item, component, tests[:1])  # the likeliest file first: most pieces are noticed there
+            run, hangs = attempt(item, component, tests[:1])  # the likeliest file first: most pieces are noticed there
             if run.code in (0, 5) and tests[1:]:
                 passed = run.passed
-                run = attempt(item, component, tests[1:])
+                run, hangs = attempt(item, component, tests[1:])
                 run.passed = passed + run.passed
-            if run.foreign:
+            if hangs:
+                item.verdict, item.detail = "noticed", "its tests do not finish without it"
+            elif run.foreign:
                 item.detail = "its tests ran the current code, not the copy"
                 foreign.append(run.foreign)
             elif run.code == 0:
@@ -715,14 +735,18 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
     except (OSError, RuntimeError) as exc:
         return result(Status.INCONCLUSIVE, "not-run", f"the tree could not be copied: {exc}")
     try:
+        begun = time.monotonic()
         now = copies.run(component, tests, None, timeout, first_failure=False)
-        without = copies.run(component, tests, (live.path, live.mutated), timeout, first_failure=False) if live else None
+        limit = min(timeout, max(HANG_SECONDS, 5 * (time.monotonic() - begun)))
+        without = copies.run(component, tests, (live.path, live.mutated), limit, first_failure=False) if live else None
     finally:
         copies.close()
     evidence = {"failed_now": now.failed[:10], "failed_without": without.failed[:10] if without else [],
                 "example": _example(now if now.code else without)}
     if now.foreign or (without is not None and without.foreign):
         return result(Status.INCONCLUSIVE, "not-run", f"the test imports {now.foreign} (outside the copy)", **evidence)
+    if now.code == 0 and without is not None and without.timed_out:
+        return result(Status.PASSED, "covered", "the test passes now and does not finish without this piece", **evidence)
     if now.code is None or (without is not None and without.code is None):
         return result(Status.INCONCLUSIVE, "not-run", "the tests did not finish", **evidence)
     if without is None:

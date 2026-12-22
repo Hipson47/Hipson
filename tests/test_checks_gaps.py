@@ -2,6 +2,8 @@
 
 import json
 import re
+import sys
+import time
 from unittest import SkipTest
 from unittest.mock import patch
 
@@ -372,6 +374,50 @@ def test_an_id_never_moves_to_another_piece(tmp_path):
     assert gaps.prove_gap(project, only[3], ["tests/test_saves.py"])["verdict"] not in ("resolved", "unknown")
     target.write_text(first.replace("db.add(2)", "db.add(20)"), encoding="utf-8")
     assert "changed; list the pieces again" in gaps.prove_gap(project, only[3], ["tests/test_saves.py"])["summary"]
+
+
+WALK = """def reachable(links, start):
+    found = [start]
+    for name in found:
+        for other in links.get(name, []):
+            found.append(other)
+    return found
+"""
+
+
+@_project_python
+def test_a_piece_without_which_the_tests_never_finish_is_noticed_soon(tmp_path):
+    project = _repo(tmp_path, {**GREEN, "shop/walk.py": WALK})
+    (project / "shop" / "walk.py").write_text(WALK.replace(
+        "            found.append(other)\n", "            if other in found:\n                continue\n            found.append(other)\n"),
+        encoding="utf-8")
+    (project / "tests" / "test_walk.py").write_text(
+        "from shop.walk import reachable\n\n\ndef test_cycle():\n"
+        "    assert reachable({'a': ['b'], 'b': ['a']}, 'a') == ['a', 'b']\n", encoding="utf-8")
+    started = time.monotonic()
+    with patch.object(gaps, "HANG_SECONDS", 3.0):
+        found = gaps.find(project, budget=60)
+        assert [item["verdict"] for item in found["pieces"]] == ["noticed"], found
+        assert "do not finish" in found["pieces"][0]["detail"] and found["status"] == "passed", found
+        proven = gaps.prove_gap(project, found["pieces"][0]["id"], ["tests/test_walk.py"])
+    assert proven["verdict"] == "covered" and "does not finish" in proven["summary"], proven
+    assert time.monotonic() - started < 30
+
+
+@_project_python
+def test_a_piece_without_which_the_memory_would_fill_up_is_stopped(tmp_path):
+    if not sys.platform.startswith("linux"):
+        return  # the limit is only enforced there; the time limit applies everywhere
+    source = "def fill(limit):\n    data = []\n    while True:\n        data.append(bytearray(10 ** 7))\n    return len(data)\n"
+    project = _repo(tmp_path, {**GREEN, "shop/fill.py": source})
+    (project / "shop" / "fill.py").write_text(source.replace(
+        "    while True:\n", "    while True:\n        if len(data) >= limit:\n            break\n"), encoding="utf-8")
+    (project / "tests" / "test_fill.py").write_text(
+        "from shop.fill import fill\n\n\ndef test_fill():\n    assert fill(3) == 3\n", encoding="utf-8")
+    with patch.object(gaps, "MAX_MEMORY", 300 * 2 ** 20):
+        found = gaps.find(project, budget=60)
+    assert [item["verdict"] for item in found["pieces"]] == ["noticed"], found
+    assert "test_fill fails without it" in found["pieces"][0]["detail"], found
 
 
 @_project_python

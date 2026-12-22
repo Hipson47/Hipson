@@ -11,7 +11,7 @@ It reports what pytest's own output leaves open:
   seed both trees generate the same inputs, so the sets of failing inputs can be compared. This uses the documented
   `test.hypothesis.inner_test` hook.
 
-HIPSON_PROBE_OUT names the JSON file to write.
+HIPSON_PROBE_OUT names the JSON file to write. HIPSON_PROBE_MEMORY limits the data of the process, in bytes.
 """
 
 from __future__ import annotations
@@ -29,11 +29,22 @@ import pytest
 NAME = "hipson_pytest_probe"
 LIMIT = 2000
 ALL_TESTS = "--maxfail=0 --continue-on-collection-errors -o verbosity_assertions=2"  # what baseline.prepare adds
-OUT, FOREIGN, TREE, COLLECT = (os.environ.pop(f"HIPSON_PROBE_{name}", "") for name in ("OUT", "FOREIGN", "TREE", "COLLECT"))
+OUT, FOREIGN, TREE, COLLECT, MEMORY = (
+    os.environ.pop(f"HIPSON_PROBE_{name}", "") for name in ("OUT", "FOREIGN", "TREE", "COLLECT", "MEMORY"))
 for _name, _ours in (("PYTEST_PLUGINS", NAME), ("PYTEST_ADDOPTS", ALL_TESTS)):  # not for pytest runs inside tests
     _rest = os.environ.pop(_name, "").removesuffix(_ours).rstrip(", ")
     if _rest:
         os.environ[_name] = _rest
+
+if MEMORY:  # code without the line that ends a loop can also fill the memory of the machine (enforced on Linux)
+    try:
+        import resource
+
+        _soft, _hard = resource.getrlimit(resource.RLIMIT_DATA)
+        _most = int(MEMORY) if _hard == resource.RLIM_INFINITY else min(int(MEMORY), _hard)
+        resource.setrlimit(resource.RLIMIT_DATA, (_most, _hard))
+    except (ImportError, OSError, ValueError):
+        pass
 
 _tests: dict[str, dict[str, Any]] = {}
 _current: list[str] = [""]

@@ -54,6 +54,7 @@ class Run:
     failed: list[str] = field(default_factory=list)
     passed: list[str] = field(default_factory=list)
     foreign: str = ""  # a module that came from the current tree although a copy was to be tested
+    timed_out: bool = False
 
 
 def extract_base(project: Path, base: str, destination: Path) -> None:
@@ -124,7 +125,7 @@ def run(argv: list[str], cwd: Path, env: dict[str, str], timeout: float = TIMEOU
     if error == "missing":
         return Run(code=None, output=output)
     return Run(code=code, output=output, failed=sorted(set(_FAILED_NODE.findall(output))),
-               passed=sorted(set(_PASSED_NODE.findall(output))), foreign=foreign)
+               passed=sorted(set(_PASSED_NODE.findall(output))), foreign=foreign, timed_out=error == "timeout")
 
 
 def probe_report(path: Path) -> dict[str, Any]:
