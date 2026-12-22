@@ -236,6 +236,19 @@ def test_a_new_failure_with_an_unusual_name_is_not_hidden_behind_an_old_one(tmp_
 
 
 @_project_python
+def test_a_failed_session_hook_is_seen_above_a_long_output_at_exit(tmp_path):
+    conftest = "import atexit\nimport shop.pricing\n\natexit.register(lambda: print('bye\\n' * 100))\n\n\n" \
+               "def pytest_sessionfinish(session):\n    if shop.pricing.total(2, 5) != 10:\n        session.exitstatus = 1\n"
+    project = _repo(tmp_path, {**FILES, "conftest.py": conftest, "tests/test_pricing.py": "\n",
+                               "tests/test_stock.py": "import shop.pricing\n\n\ndef test_old():\n    assert 1 == 2\n"})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "return qty * price", "return price * qty"))
+    assert "decision" not in answer and "already on the base" in answer["systemMessage"], answer
+    _edit(project, "shop/pricing.py", "return price * qty", "return price + qty")
+    answer = _hook(project, "stop")
+    assert answer.get("decision") == "block" and "exit status 1" in answer["reason"], answer
+
+
+@_project_python
 def test_a_failure_that_only_differs_below_its_first_line_is_not_the_old_one(tmp_path):
     state = "SEEN = ['a']\n\n\ndef visit(name):\n    return None\n\n\ndef check():\n" \
             "    raise ValueError('invalid settings:\\n  field ' + SEEN[-1])\n"

@@ -174,7 +174,8 @@ hook). If there are more, the result is `inconclusive` and says how many were no
 requirements: it finds the unverified line, a person or an agent has to say what should be true.
 
 Without the line that ends a loop the tests may never finish. A trial that takes at least ten seconds and five times as
-long as in an unchanged copy is stopped and counts as noticed. On Linux it is also limited to 4 GB of data.
+long as in an unchanged copy is stopped and counts as noticed. On Linux it is also limited to 4 GB of data, or 2 GB
+when six run side by side. Tests that need more than that in an unchanged copy give no verdict.
 
 A restructuring that no test covers in detail raises several questions at once, most of them about code that does the
 same as before. Expect that when you turn the hook on for such work, or run `prove --gaps` yourself when you want it.

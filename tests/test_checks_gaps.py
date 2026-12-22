@@ -414,12 +414,14 @@ def test_slow_tests_that_check_nothing_are_not_taken_for_a_hang(tmp_path):
         assert [item["verdict"] for item in found["pieces"]] == ["unnoticed"], found
         proven = gaps.prove_gap(project, found["pieces"][0]["id"], ["tests/test_slow.py"], timeout=2)
         assert proven["status"] == "inconclusive", proven
+    limits = []
     stopped = regression.Run(code=None, output="", timed_out=True)
     for control in (stopped, regression.Run(code=1, output="")):  # no time left for the control run, or it fails
-        with patch.object(gaps._Copies, "run", lambda _self, _component, _tests, change, _limit, control=control, **_:
-                          control if change is None else stopped):
+        with patch.object(gaps._Copies, "run", lambda _self, _component, _tests, change, limit, control=control, **_:
+                          control if change is None else limits.append(limit) or stopped):
             found = gaps.find(project, budget=60)
         assert [item["verdict"] for item in found["pieces"]] == ["not-run"] and found["status"] == "inconclusive", found
+    assert limits == [gaps.HANG_SECONDS] * 2  # the rest of the time belongs to the other pieces
 
 
 @_project_python
@@ -434,8 +436,15 @@ def test_a_piece_without_which_the_memory_would_fill_up_is_stopped(tmp_path):
         "from shop.fill import fill\n\n\ndef test_fill():\n    assert fill(3) == 3\n", encoding="utf-8")
     with patch.object(gaps, "MAX_MEMORY", 300 * 2 ** 20):
         found = gaps.find(project, budget=60)
-    assert [item["verdict"] for item in found["pieces"]] == ["noticed"], found
-    assert "test_fill fails without it" in found["pieces"][0]["detail"], found
+        assert [item["verdict"] for item in found["pieces"]] == ["noticed"], found
+        assert "test_fill fails without it" in found["pieces"][0]["detail"], found
+        # two tests that each keep 200 MB fail together under the limit, whatever the change is
+        (project / "tests" / "test_fill.py").write_text(
+            "import shop.fill\n\nKEPT = []\n\n\ndef test_one():\n    KEPT.append(bytearray(180 * 2 ** 20))\n\n\n"
+            "def test_two():\n    KEPT.append(bytearray(180 * 2 ** 20))\n", encoding="utf-8")
+        found = gaps.find(project, budget=60)
+        assert [item["verdict"] for item in found["pieces"]] == ["not-run"] and found["status"] == "inconclusive", found
+        assert gaps.prove_gap(project, found["pieces"][0]["id"], ["tests/test_fill.py"])["status"] == "inconclusive"
 
 
 @_project_python

@@ -162,6 +162,16 @@ def test_a_shared_contract_selects_the_checks_of_every_component_that_uses_it(tm
 
 
 @_project_python
+def test_a_contract_is_recognised_by_its_directory_too(tmp_path):
+    paths = ["openapi/v1.yaml", "specs/public-openapi.yaml", "api/Swagger/v2.json", "api/thing.openapi.yml"]
+    project = _repo(tmp_path, {**MIXED, **{path: MIXED["openapi.json"] for path in paths}})
+    for path in paths:
+        _edit(project, path, '"version": "1"', '"version": "2"')
+    plan, _profile = cli.build_check_plan(project, "fast", "HEAD")
+    assert {check.id for check in plan.checks if check.kind == "contract"} == {f"api.openapi-diff:{path}" for path in paths}
+
+
+@_project_python
 def test_an_ordinary_change_stays_in_its_component(tmp_path):
     project = _repo(tmp_path, MIXED)
     _edit(project, "web/src/client.ts", "export default", "export const copy = 1;\nexport default")

@@ -28,6 +28,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from queue import SimpleQueue
 from types import CodeType
@@ -540,21 +541,22 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
         foreign: list[str] = []
         failing: dict[str, list[tuple[Piece, str]]] = {root: [] for root in components}
 
-        usual: dict[tuple[str, ...], float] = {}  # seconds the tests take in an unchanged copy, if they pass there
+        usual: dict[tuple[str, ...], float] = {}  # seconds in an unchanged copy; inf if the tests do not pass there
 
         def attempt(item: Piece, component: Component, tests: list[str]) -> tuple[regression.Run, bool]:
             """The run without the piece, and whether it hangs: undoing the line that ends a loop never finishes."""
             key, change = (component.root, *tests), (item.path, item.mutated)
             for _ in range(2):
-                left, limit = max(1.0, deadline - time.monotonic()), max(HANG_SECONDS, 5 * usual.get(key, 0.0))
+                known = usual.get(key, 0.0)
+                left, limit = max(1.0, deadline - time.monotonic()), max(HANG_SECONDS, 5 * known if isfinite(known) else 0)
                 run = copies.run(component, tests, change, min(left, limit))
                 if run.timed_out and left > limit:
                     if key not in usual:
                         begun = time.monotonic()
                         control = copies.run(component, tests, None, max(1.0, deadline - begun))
                         usual[key] = time.monotonic() - begun if control.code == 0 else float("inf")
-                    if 5 * usual[key] <= limit:
-                        return run, True
+                    if 5 * usual[key] <= limit or not isfinite(usual[key]):
+                        return run, isfinite(usual[key])
                 elif not run.code or not _only_timing(run):  # a slow moment is not a test that notices the change
                     break
             return run, False
@@ -564,10 +566,11 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
             if deadline - time.monotonic() <= 1:
                 item.detail = "no time left"
                 return
-            run, hangs = attempt(item, component, tests[:1])  # the likeliest file first: most pieces are noticed there
+            used = tests[:1]  # the likeliest file first: most pieces are noticed there
+            run, hangs = attempt(item, component, used)
             if run.code in (0, 5) and tests[1:]:
-                passed = run.passed
-                run, hangs = attempt(item, component, tests[1:])
+                passed, used = run.passed, tests[1:]
+                run, hangs = attempt(item, component, used)
                 run.passed = passed + run.passed
             if hangs:
                 item.verdict, item.detail = "noticed", "its tests do not finish without it"
@@ -583,9 +586,12 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
                 item.detail = "only a time limit or an unstable test failed without it"
             elif regression.interface_only(run):
                 item.verdict, item.detail = "dependent", "the rest of the change needs it, so it cannot be judged alone"
+            elif ("MemoryError" in run.output or not run.failed) and copies.run(
+                    component, used, None, max(1.0, deadline - time.monotonic())).code != 0:
+                item.detail = "its tests do not pass in an unchanged copy with the memory a trial gets"
             else:
                 root = copies.scratch / "0" / "tree" / component.root
-                node = next((name for name in run.failed if regression.is_node(name, root)), tests[0])
+                node = next((name for name in run.failed if regression.is_node(name, root)), used[0])
                 item.verdict, item.detail = "noticed", f"{node} fails without it"
                 failing[component.root].append((item, node))
 
@@ -738,9 +744,6 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
         copies.memory = MAX_MEMORY
         begun = time.monotonic()
         now = copies.run(component, tests, None, timeout, first_failure=False)
-        if now.code and "MemoryError" in now.output:  # these tests need more
-            copies.memory, begun = 0, time.monotonic()
-            now = copies.run(component, tests, None, timeout, first_failure=False)
         limit = min(timeout, max(HANG_SECONDS, 5 * (time.monotonic() - begun)))
         without = copies.run(component, tests, (live.path, live.mutated), limit, first_failure=False) if live else None
     finally:
@@ -753,6 +756,9 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
         return result(Status.PASSED, "covered", "the test passes now and does not finish without this piece", **evidence)
     if now.code is None or (without is not None and without.code is None):
         return result(Status.INCONCLUSIVE, "not-run", "the tests did not finish", **evidence)
+    if now.code and ("MemoryError" in now.output or not 0 < now.code < 6):
+        return result(Status.INCONCLUSIVE, "not-run", "the tests did not run to the end with the memory a trial gets "
+                      f"({MAX_MEMORY // 2 ** 30} GB)", **evidence)
     if without is None:
         if now.code == 0:
             return result(Status.PASSED, "resolved", f"{path} no longer contains this piece and the test passes", **evidence)

@@ -77,11 +77,19 @@ _Result = TypeVar("_Result")
 _parallel_processes: ContextVar[_RunningProcesses | None] = ContextVar("_parallel_processes", default=None)
 
 
+def _text(output: bytes) -> str:
+    return output.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
 def _tail(text: str) -> str:
     from hipson.redaction import redact_text
 
     # redacted before it is cut: half a key or an opening quote alone is not recognised any more
     lines = redact_text(text.strip()[-MAX_REDACTED:]).splitlines()[-TAIL_LINES:]
+    for mark in ("hipson: this run also failed", "hipson: failing tests: "):  # said before other output at exit
+        last = text.rfind(f"\n{mark}") + 1
+        if last and not any(line.startswith(mark) for line in lines):
+            lines.insert(0, redact_text(text[last:last + 2000].splitlines()[0]))
     return "\n".join(line[:400] for line in lines)
 
 
@@ -120,7 +128,7 @@ def run_process(argv: list[str], *, cwd: str, timeout: float, env: dict[str, str
     try:
         try:
             output, _ = child.communicate(timeout=timeout)
-            return child.returncode, output.decode("utf-8", "replace"), ""
+            return child.returncode, _text(output), ""
         except subprocess.TimeoutExpired as expired:
             exited = child.poll()  # the tool itself may have finished while something it started holds the pipe
             _kill_group(child)
@@ -151,7 +159,7 @@ def _drain(child: subprocess.Popen[bytes], expired: subprocess.TimeoutExpired) -
             child.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-    return output.decode("utf-8", "replace") if isinstance(output, bytes) else (output or "")
+    return _text(output) if isinstance(output, bytes) else (output or "")
 
 
 def _kill_group(child: subprocess.Popen[bytes]) -> None:
