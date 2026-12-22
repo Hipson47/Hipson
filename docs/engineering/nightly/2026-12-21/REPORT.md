@@ -2,7 +2,8 @@
 
 Status on 2026-12-22: all measurements were made at `dba4cfb` or earlier (each table names its commit). The final source is
 `3c08cc0`. It adds fixes for repositories that git cannot read (section 5) and does not change what the hook does in a
-healthy repository. Full suite on WSL at `3c08cc0`: 1,404 passed, 0 failed, 0 skipped. Tests of the checks on native Windows: 175 passed, 5 skipped, 0 failed.
+healthy repository. Full suite on WSL at `3c08cc0`: 1,404 passed, 0 failed, 0 skipped. Tests of the checks on native
+Windows: 175 passed, 5 skipped, 0 failed.
 GitHub CI: the runs of the final commit had not finished when this was written; their state is on
 [PR #10](https://github.com/Hipson47/Hipson/pull/10). The last commit with finished jobs, `e5385e8`, was green on Linux (with
 the mutation steps) and red on Windows, for reasons that are fixed since (section 5).
@@ -31,7 +32,8 @@ miejsca zwykle wydłużało sesję, najwyżej o jakieś 30 s, i nic nie poprawi�
 **3. Czy przestał powtarzać odziedziczone błędy i nie ukrywa nowych?** Tak, w opcjonalnym trybie `baseline`. Na zadaniu
 z dwoma starymi błędami natywny hook zatrzymał agenta 3 razy w każdym z 12 przebiegów, a Hipson ani razu. Nowe błędy nadal
 blokują, a przepuszczony stop nigdy nie jest oznaczony jako zaliczony. Recenzenci znaleźli tej nocy kilkanaście
-ścieżek, na których nowa awaria mogła się schować, a jedną kolejną, tylko na Windowsie, wykryło CI. Znane są naprawione, ale rzadsze pewnie jeszcze istnieją.
+ścieżek, na których nowa awaria mogła się schować, a jedną kolejną, tylko na Windowsie, wykryło CI. Znane są naprawione,
+ale rzadsze pewnie jeszcze istnieją.
 Jeśli nowa awaria wypisuje dokładnie to samo co stara, narzędzie jej nie odróżni.
 
 **4. Co włączyłbym jutro?**
@@ -294,8 +296,8 @@ The previous version (`4f2b842`) blocked three times with the same text on this 
 
 ## 5. Independent reviews
 
-All reviewers were Claude subagents (`code-reviewer`, `security-reviewer`), read-only, each with a fresh context. No other
-model family reviewed this code: Codex refuses reviews of this repository (its provider's filter), and that was not
+All reviewers were Claude subagents (`code-reviewer`, `security-reviewer`), read-only. "New reviewer" means a fresh context;
+rechecks, and round 6, were done by the reviewer who already knew the findings. No other model family reviewed this code: Codex refuses reviews of this repository (its provider's filter), and that was not
 worked around.
 
 | Round | Commit | Result |
@@ -325,8 +327,8 @@ return at the end of a line kept Hipson from reading the test names in pytest's 
 tests that showed it pass on native Windows with the final code, and fail again when only that one line is taken out.
 
 **A false pass that was already in #9.** While looking for the open Windows cause I saw that a failing `git diff` was read as
-"nothing changed". The reviewer then found the wider case. Before the three
-commits of round 6, `check`, `guard` and `prove` ended with exit code 0, and the hook said nothing, when
+"nothing changed". The reviewer then found the wider case. Before the three commits of
+round 6, `check`, `guard` and `prove` ended with exit code 0, and the hook said nothing, when
 
 - the index, `HEAD` or the configuration of the repository was damaged, or the commit of `HEAD` was missing;
 - the checkout belonged to another user ("dubious ownership", common in containers);
