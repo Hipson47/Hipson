@@ -114,17 +114,21 @@ temporary directory) and attribute it:
 |---|---|---|
 | new | it does not fail on the base | blocks (at most three times) |
 | changed | it fails on the base too, but differently | blocks (at most three times) |
-| inherited | the unchanged test, with unchanged configuration, fails with the same complete evidence twice on the base | shown once with the command to reproduce it, then allowed |
-| uncertain | anything else | blocks once per distinct set of failures |
+| inherited | the unchanged test, with unchanged configuration, fails with the same complete evidence on the base: once alone and once together with every test the check selects | shown once with the command to reproduce it, then allowed |
+| uncertain | anything else | blocks once per distinct set of failures; up to three times if the run did not say what failed |
 
 An inherited failure is still a failure. The status stays `failed`, the exit code stays 1, and the hook says
 "checks still FAIL, stop allowed".
 
 What counts as uncertain: a changed test, conftest, lock file or tool configuration; a failure that files already edited
-when the session began could cause (Python tests: through imports); a missing tool; no time left; a result that differs between two base runs; a run that also failed
-outside its tests (coverage threshold, session hook); a base run that imported the current code; and any test runner
+when the session began could cause (Python tests: through imports); a missing tool; no time left; a test that gives another result alone than among the others,
+on the base or now; a run that also failed outside its tests (coverage threshold, session hook, interruption); a base run that imported the current code; and any test runner
 other than pytest, because its report names the failing test but not how it failed. Linters and type checkers are
 compared finding by finding, including the source line and the enclosing definitions.
+
+The second base run covers the whole selection because a test can depend on an earlier one: if the change breaks what
+that one prepared, the test fails alone on the base as well, with the same message. It costs about as much as the check
+itself, only when a failure also exists on the base, and the result is cached for that base and selection.
 
 A property test stops at its first counterexample, so an old failure can hide a second defect. For these tests both
 trees are run through the same generated inputs and the sets of failing inputs are compared.
