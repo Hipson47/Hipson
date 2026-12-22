@@ -44,6 +44,7 @@ from typing import Any
 
 from hipson.checks import codeintel, gitutil, parsers, regression, runner, toolchain
 from hipson.checks.model import CheckResult, CheckSpec, Diagnostic, Status, quote
+from hipson.checks.parsers import normalize
 from hipson.checks.planner import Plan
 from hipson.checks.profile import detect
 from hipson.redaction import redact_text
@@ -101,25 +102,10 @@ class Outcome:
     digest: str = ""  # of the unredacted text, so two different secrets never look like the same failure
     examples: str = ""  # "" ordinary test, "yes" property test, "no" property test whose inputs cannot be listed
     failures: int = 1  # a test can fail itself and again in the teardown of a fixture
+    said: str = ""  # parsers.failure_digest of the printed report, to compare with the run of the whole selection
 
 
 # ---------------------------------------------------------------------------- evidence
-
-def normalize(text: str, *trees: Path | str) -> str:
-    """Remove only what differs between two runs of the same failure in two places.
-
-    Values must survive: a duration, a hexadecimal number or "line 7" in a message may be the difference that matters.
-    """
-    roots = {str(path) for tree in trees for path in (tree, os.path.realpath(tree))}
-    for root in sorted(roots, key=len, reverse=True):
-        text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
-    text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
-    if "pytest-of-" in text:  # tried once per word: from every character, a long word would take minutes
-        text = re.sub(r"(?<![^\s'\"])[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
-    text = re.sub(r"^(?!E )([^\n:]+\.\w+):\d+(:\d+)?: ", r"\1: ", text, flags=re.MULTILINE)
-    text = re.sub(r"(\b[Ff]ile [^\n]{1,500}?, line )\d+", r"\1N", text)
-    return "\n".join(line.rstrip() for line in text.strip().splitlines())
-
 
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
@@ -261,7 +247,7 @@ def _starts_pytest(spec: CheckSpec) -> bool:
     return bool(spec.argv) and spec.id == "python.pytest" and not spec.internal and Path(_pytest(spec)[-1]).stem == "pytest"
 
 
-ALL_TESTS = "--maxfail=0 --continue-on-collection-errors"  # the probe removes this text again for nested runs
+ALL_TESTS = "--maxfail=0 --continue-on-collection-errors -o verbosity_assertions=2"  # the probe removes this text again for nested runs
 
 
 def prepare(plan: Plan) -> Plan:
@@ -306,6 +292,9 @@ def _junit(path: Path, *trees: Path | str) -> dict[str, Outcome] | None:
     return found
 
 
+TIMED_OUT = "the comparison run timed out"
+
+
 def _run_nodes(spec: CheckSpec, tree: Path, nodes: list[str], timeout: float, *, current: Path | None = None,
                collect: dict[str, Any] | None = None) -> tuple[dict[str, Outcome] | None, str]:
     """Run exactly these tests in `tree`; (None, reason) when the run says nothing about them.
@@ -330,7 +319,7 @@ def _run_nodes(spec: CheckSpec, tree: Path, nodes: list[str], timeout: float, *,
             env |= {"HIPSON_PROBE_FOREIGN": str(current), "HIPSON_PROBE_TREE": str(tree)}
         code, output, error = runner.run_process([*argv, *nodes], cwd=spec.cwd, timeout=timeout, env=env)
         if error == "timeout":
-            return None, "the comparison run timed out"
+            return None, TIMED_OUT
         if error or code is None:
             return None, "the test runner is not available"
         if code == 4 and re.search(r"not found: |file or directory not found", output):
@@ -349,6 +338,10 @@ def _run_nodes(spec: CheckSpec, tree: Path, nodes: list[str], timeout: float, *,
         parts: dict[str, list[str]] = {}
         for node, label, _message in parsers.failed_subtests(output):
             parts.setdefault(node, []).append(normalize(label, tree))
+        sections = parsers.pytest_sections(output)
+        for node in nodes:
+            if (outcome := _find(outcomes, node)) is not None and outcome.status in ("failed", "error"):
+                outcome.said = parsers.failure_digest(sections, node, tree)
         for node, labels in parts.items():  # the report file does not say which subtests failed
             if (outcome := _find(outcomes, node)) is not None:
                 text = "\nfailed subtests: " + "; ".join(sorted(labels))
@@ -427,7 +420,11 @@ def _base_outcomes(spec: CheckSpec, project: Path, tree: Path, nodes: list[str],
     failed = [node for node in present if node in found and found[node][0].status in ("failed", "error")]
     if failed:
         selection = [path for path in spec.scope if (tree / spec.component / path).exists()]
-        together, reason = _run_nodes(rebased, tree, selection, deadline - time.monotonic(), current=project)
+        seconds = deadline - time.monotonic()
+        together, reason = _run_nodes(rebased, tree, selection, seconds, current=project)
+        if reason == TIMED_OUT:  # remembered with the time it had, so that not every stop spends it again
+            found.update({node: [found[node][0], Outcome("timeout", evidence=str(int(seconds)))] for node in failed})
+            return found, ""
         if not together:
             return found, reason or "the base run did not report the selected tests"
         for node in failed:
@@ -489,10 +486,13 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return UNCERTAIN, "the base copy cannot run this test the same way (missing file, module or service)"
     if len(before) < 2:
         return UNCERTAIN, "the base failure could not be confirmed by a second run"
+    if before[1].status == "timeout":
+        return UNCERTAIN, ("alone it fails on the base too, but running all selected tests there takes longer than the hook "
+                           "has, so it is open whether they pass together; `hipson check --baseline` takes the time")
     if before[1].status == "passed":
         return UNCERTAIN, ("on the base it fails alone but passes together with the other tests; now it fails there too, so "
                            "this change may have broken what it relies on (or it is flaky)")
-    if before[1] != first:
+    if replace(before[1], said="") != replace(first, said=""):
         return UNCERTAIN, "unstable on the base: alone and together with the other tests it gave different results"
     if (first.status, first.digest) != (now.status, now.digest):
         return CHANGED, "also fails on the base, but with a different failure"
@@ -508,6 +508,9 @@ def _matches_full_run(result: CheckResult, node: str, now: Outcome) -> bool:
         return re.sub(r"\s+", "", re.sub(r"^E(\s|$)", "", text, flags=re.MULTILINE))
 
     evidence, name = flat(now.evidence), node.partition("::")[2] or node
+    full = {item.digest for item in result.diagnostics if item.node == node}
+    if now.said and full and "" not in full:
+        return full == {now.said}
     messages = [re.sub(rf"^(failed|error) {re.escape(name)}( \[subtest .*?\](?=: |$))?(: )?", "", item.message)
                 for item in result.diagnostics if item.node == node]
     if len(messages) > now.failures:
@@ -551,9 +554,12 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
         return [item(spec.id, UNCERTAIN, "the checks were not run with a comparison in mind (see baseline.prepare)")]
     outside = next((line.partition(OUTSIDE)[2] for line in result.tail.splitlines() if line.startswith(OUTSIDE)), "")
     beside = [replace(item(spec.id, UNCERTAIN, f"the run also failed outside its tests: {redact_text(outside)}"),
-                      command="", digest=_digest(outside))] if outside else []
+                      command="", digest=_digest(outside),
+                      unlisted=bool(re.search(r"interrupted|stopped before", outside)))] if outside else []
     if not nodes:
-        return beside or [replace(item(spec.id, UNCERTAIN, "the failure names no test"), unlisted=True)]
+        said = "; ".join(found.render() for found in result.diagnostics[:3]) or result.summary
+        return beside or [replace(item(spec.id, UNCERTAIN, "the failure names no test"), evidence=redact_text(said)[:300],
+                                  unlisted=True)]
     if len(nodes) > MAX_NODES:
         return [item(spec.id, UNCERTAIN, f"{len(nodes)} failing tests are too many to compare one by one")]
     python = _python(spec)
@@ -562,7 +568,9 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
         return beside + [item(node, UNCERTAIN, reason) for node in nodes]
     key = cache.key(plan.base, spec, project / component, python[0] if python else "")
     known = cache.nodes(key)
-    missing = [node for node in nodes if node not in known]
+    left = deadline - time.monotonic()
+    missing = [node for node in nodes if node not in known or any(
+        outcome.status == "timeout" and left > 1.5 * int(outcome.evidence) for outcome in known[node])]
     if missing:
         fresh, reason = _base_outcomes(spec, project, tree.get({component}), missing, deadline)
         if not reason:
@@ -597,8 +605,10 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
         relative = (PurePosixPath(component) / path).as_posix() if component != "." else path
         if verdict in (INHERITED, CHANGED) and relative in plan.changed and _test_changed(project, plan.base, relative, name):
             verdict, why = UNCERTAIN, "the test itself changed, so its old failure is not comparable"
-        items.append(replace(item(node, verdict, why, now.evidence if now else "", before[0].evidence if before else ""),
-                             timing=slow))
+        found_item = item(node, verdict, why, now.evidence if now else "", before[0].evidence if before else "")
+        if verdict == UNCERTAIN:  # what the full run said can be the part that is new
+            found_item.digest = _digest(found_item.digest + _failure_digest(result, node))
+        items.append(replace(found_item, timing=slow))
     return items
 
 
@@ -736,7 +746,7 @@ class _Cache:
         entry["used"] = now
         for node, items in outcomes.items():
             stable = len(items) == 1 and items[0].status in ("passed", "absent", "skipped")
-            confirmed = len(items) == 2 and items[0] == items[1]
+            confirmed = len(items) == 2 and (items[1].status == "timeout" or items[0] == replace(items[1], said=items[0].said))
             if stable or confirmed:  # an unstable or unconfirmed result is asked for again next time
                 entry["nodes"][node] = [asdict(item) for item in items]
         for old in sorted(entries, key=lambda name: entries[name].get("used", 0))[:-CACHE_LIMIT]:
@@ -748,10 +758,10 @@ class _Cache:
 
 def _failure_digest(result: CheckResult, name: str = "") -> str:
     """Identity of a failure that was not compared: what it says, without the timing that differs in every run."""
-    said = [f"{item.path or ''} {item.message}" for item in result.diagnostics if not name or name in (item.node, result.id)]
+    said = [f"{item.path or ''} {item.message} {item.digest}" for item in result.diagnostics if not name or name in (item.node, result.id)]
     if not name or name == result.id:  # a tool may list only the first failures; its summary counts them all
         said += [re.sub(r"\d+ pass(ed|ing)", "", result.summary)] if said else []
-    said += [line for line in result.tail.splitlines() if line.startswith("E ")]
+        said += [line for line in result.tail.splitlines() if line.startswith("E ")]
     return _digest(normalize("\n".join(said or result.tail.splitlines()[-15:])))
 
 

@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import time
+from functools import partial
 from unittest import SkipTest
 from unittest.mock import patch
 
@@ -210,11 +211,77 @@ def test_another_failing_subtest_is_not_the_old_one(tmp_path):
 
 @_project_python
 def test_an_interrupted_run_is_not_an_old_failure(tmp_path):
+    # and it keeps blocking: what the tests after it would say stays unknown
     stop = "import pytest\n\nimport shop.pricing\n\n\ndef test_z():\n    pytest.exit('no database')\n"
     project = _repo(tmp_path, {**FILES, "tests/test_a.py": "import shop.pricing\n\n\ndef test_old():\n    assert 0\n",
                                "tests/test_b.py": stop, "tests/test_stock.py": "\n"})
     answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty * price", "qty + price"))
     assert answer.get("decision") == "block" and "interrupted" in answer["reason"], answer
+    assert _hook(project, "stop").get("decision") == "block"
+
+
+@_project_python
+def test_a_failure_that_only_differs_below_its_first_line_is_not_the_old_one(tmp_path):
+    state = "SEEN = ['a']\n\n\ndef visit(name):\n    return None\n\n\ndef check():\n" \
+            "    raise ValueError('invalid settings:\\n  field ' + SEEN[-1])\n"
+    project = _repo(tmp_path, {**FILES, "tests/test_stock.py": "\n", "shop/state.py": state,
+                               "tests/test_a.py": "from shop.state import visit\n\n\ndef test_1():\n    assert not visit('b')\n",
+                               "tests/test_b.py": "from shop.state import check\n\n\ndef test_2():\n    check()\n"})
+    answer = _first_stop(project, lambda: _edit(project, "shop/state.py", "    return None", "    return  # nothing yet"))
+    assert "decision" not in answer and "already on the base" in answer["systemMessage"], answer
+    _edit(project, "shop/state.py", "    return  # nothing yet", "    SEEN.append(name)")
+    assert _hook(project, "stop").get("decision") == "block"
+
+
+@_project_python
+def test_many_failures_with_long_names_are_told_apart_by_what_they_say(tmp_path):
+    cases = "import pytest\nfrom shop.pricing import total\n\n\n@pytest.mark.parametrize('n', range(45))\n" \
+            f"def test_{'n' * 90}(n):\n    assert total(n, 1) == n + 1\n"
+    project = _repo(tmp_path, {**FILES, "tests/test_stock.py": "\n", "tests/test_pricing.py": cases})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "qty * price", "qty * price * 1"))
+    assert answer.get("decision") == "block", answer
+    assert "decision" not in _hook(project, "stop")
+    _edit(project, "shop/pricing.py", "return qty * price * 1", "raise KeyError('new defect')")
+    assert _hook(project, "stop").get("decision") == "block"
+
+
+@_project_python
+def test_a_conftest_that_the_change_broke_is_a_failure(tmp_path):
+    project = _repo(tmp_path, {**FILES, "tests/conftest.py": "from shop.pricing import total\n\nassert total\n"})
+    answer = _first_stop(project, lambda: _edit(project, "shop/pricing.py", "def total", "def amount"))
+    assert answer.get("decision") == "block" and "conftest.py" in answer["reason"], answer
+    assert "cannot import name 'total'" in answer["reason"], answer
+    missing = "ImportError while loading conftest '/x/conftest.py'.\nE   ModuleNotFoundError: No module named '{}'\n"
+    assert parsers.pytest(4, missing.format("requests"))[0] is Status.INCONCLUSIVE  # perhaps not installed
+    assert parsers.pytest(4, missing.format("shop.gone"))[0] is Status.FAILED
+
+
+@_project_python
+def test_a_base_that_is_too_slow_to_replay_is_not_replayed_at_every_stop(tmp_path):
+    slow = "import time\nfrom shop.pricing import total\n\n\ndef test_slow():\n    time.sleep(3)\n    assert total(1, 1) == 1\n"
+    project = _repo(tmp_path, {**FILES, "tests/test_pricing.py": slow + "\n\ndef test_old():\n    assert total(1, 1) == 5\n",
+                               "tests/test_stock.py": "\n"})
+    _edit(project, "shop/pricing.py", "qty * price", "qty * price * 1")
+    plan = baseline.prepare(cli.build_check_plan(project, "standard", "HEAD")[0])
+    report = runner.run_plan(plan, project, keep_going=True)
+    for limit in (3.0, 0.0):
+        started = time.monotonic()
+        with patch.object(baseline, "_run_nodes", side_effect=partial(_limited, limit)) as run:
+            compared = baseline.compare(report, plan, project, deadline=time.monotonic() + 60)
+        assert compared["counts"] == {"uncertain": 1} and not compared["retry"], compared
+        assert "takes longer than the hook has" in compared["items"][0]["reason"], compared
+        assert len(run.mock_calls) == (3 if limit else 1), run.mock_calls
+        assert time.monotonic() - started < 30
+    plenty = baseline.compare(report, plan, project, deadline=time.monotonic() + 600)
+    assert plenty["counts"] == {"inherited": 1}, plenty
+
+
+def _limited(seconds, spec, tree, nodes, timeout, **kwargs):
+    whole = "::" not in nodes[0] if nodes else True
+    return RUN_NODES(spec, tree, nodes, min(timeout, 2.0) if whole and seconds else timeout, **kwargs)
+
+
+RUN_NODES = baseline._run_nodes
 
 
 @_project_python

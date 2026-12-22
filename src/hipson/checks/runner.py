@@ -40,6 +40,7 @@ from hipson.checks.planner import Plan
 TAIL_LINES = 40
 UNSTABLE = "failed once beside the contract check and passed when repeated alone"
 MAX_REDACTED = 100_000
+MAX_DIGESTS = 500  # failing tests whose whole report is hashed
 CACHE_FILE = "last-check.json"
 
 
@@ -237,6 +238,12 @@ def _run_spec(spec: CheckSpec, timeout: float, extra_argv: list[str] | None = No
 
     status, summary, diagnostics = parsers.parse(spec.parser, code, output, spec.tool or spec.parser)
     diagnostics = [replace(item, message=redact_text(item.message)) for item in diagnostics]
+    if spec.parser == "pytest" and any(item.node for item in diagnostics):
+        sections, known = parsers.pytest_sections(output), {item.node: "" for item in diagnostics if item.node}
+        root = spec.cwd.removesuffix(os.sep + os.path.normpath(spec.component)) if spec.component != "." else spec.cwd
+        for node in list(known)[:MAX_DIGESTS]:
+            known[node] = parsers.failure_digest(sections, node, root)
+        diagnostics = [replace(item, digest=known.get(item.node, "")) for item in diagnostics]
     return CheckResult(id=spec.id, kind=spec.kind, status=status, summary=summary, exit_code=code, argv=spec.argv,
                        diagnostics=diagnostics, tail="" if status is Status.PASSED else _tail(output),
                        fix=spec.fix if status is Status.UNAVAILABLE else "")

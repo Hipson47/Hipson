@@ -28,7 +28,7 @@ import pytest
 
 NAME = "hipson_pytest_probe"
 LIMIT = 2000
-ALL_TESTS = "--maxfail=0 --continue-on-collection-errors"  # what baseline.prepare adds
+ALL_TESTS = "--maxfail=0 --continue-on-collection-errors -o verbosity_assertions=2"  # what baseline.prepare adds
 OUT, FOREIGN, TREE, COLLECT = (os.environ.pop(f"HIPSON_PROBE_{name}", "") for name in ("OUT", "FOREIGN", "TREE", "COLLECT"))
 for _name, _ours in (("PYTEST_PLUGINS", NAME), ("PYTEST_ADDOPTS", ALL_TESTS)):  # not for pytest runs inside tests
     _rest = os.environ.pop(_name, "").removesuffix(_ours).rstrip(", ")

@@ -7,9 +7,12 @@ cannot be understood, a non-zero exit is `failed` only if the tool's convention 
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections.abc import Callable
+from pathlib import Path, PurePosixPath
 
 from hipson.checks.model import Diagnostic, Status
 
@@ -47,6 +50,57 @@ _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)
 _HYPOTHESIS_EXAMPLE = re.compile(
     r"^(?P<margin>E?[ \t|]*)(?:Falsifying (?:explicit )?example|Failing test case): "
     r"(?P<example>[^\n]*\(\n(?:.{0,4000}?\n)?(?P=margin)\)|[^\n(]*\([^\n]*\))", re.DOTALL | re.MULTILINE)
+
+
+def normalize(text: str, *trees: Path | str) -> str:
+    """Remove only what differs between two runs of the same failure in two places.
+
+    Values must survive: a duration, a hexadecimal number or "line 7" in a message may be the difference that matters.
+    """
+    roots = {str(path) for tree in trees for path in (tree, os.path.realpath(tree))}
+    for root in sorted(roots, key=len, reverse=True):
+        text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
+    text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
+    if "pytest-of-" in text:  # tried once per word: from every character, a long word would take minutes
+        text = re.sub(r"(?<![^\s'\"])[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
+    text = re.sub(r"^(?!E )([^\n:]+\.\w+):\d+(:\d+)?: ", r"\1: ", text, flags=re.MULTILINE)
+    text = re.sub(r"(\b[Ff]ile [^\n]{1,500}?, line )\d+", r"\1N", text)
+    return "\n".join(line.rstrip() for line in text.strip().splitlines())
+
+
+_PYTEST_SECTION = re.compile(r"^_+ (?P<title>(?!_ )\S[^\n]*?) _+$", re.MULTILINE)
+_PYTEST_SECTION_END = re.compile(r"^(?:=+ [^\n]* =+$|-+ (?:Captured |generated ))", re.MULTILINE)
+_NOT_COMPARABLE = re.compile(r"Falsifying |Failing test case|hypothesis\.errors")  # other generated inputs in every run
+
+
+def pytest_sections(output: str) -> list[tuple[str, str]]:
+    """(title, text) of every failure pytest prints, without captured output."""
+    found = list(_PYTEST_SECTION.finditer(output))
+    sections = []
+    for index, match in enumerate(found):
+        text = output[match.end():found[index + 1].start() if index + 1 < len(found) else len(output)]
+        end = _PYTEST_SECTION_END.search(text)
+        title = re.sub(r"^ERROR (?:at setup of|at teardown of|collecting) ", "", match.group("title"))
+        sections.append((title, text[:end.start()] if end else text))
+    return sections
+
+
+def failure_digest(sections: list[tuple[str, str]], node: str, *trees: Path | str) -> str:
+    """Identity of everything pytest printed about one failing test; "" if it printed nothing that can be compared.
+
+    The one-line summary is not enough: it keeps only the first line of a message, and none beside a long test name.
+    """
+    path, _, rest = node.partition("::")
+    bare, bracket, parameters = rest.partition("[")
+    want = bare.replace("::", ".") + bracket + parameters if rest else path
+    texts = [text for title, text in sections if title == want or title.startswith((f"{want} [", f"{want} ("))
+             or (not rest and title.endswith(f"/{path}"))]
+    named = [text for text in texts if f"{PurePosixPath(path).name}:" in text]  # another file can have a test of that name
+    chosen = sorted("\n".join(line for line in normalize(text, *trees).splitlines()
+                              if line.strip("_-= ") and not re.match(r"\[gw\d+\] ", line)) for text in named or texts)
+    if not any(chosen) or any(_NOT_COMPARABLE.search(text) for text in chosen):
+        return ""
+    return hashlib.sha256("\0".join(chosen).encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def failed_subtests(output: str) -> list[tuple[str, str, str]]:
@@ -121,6 +175,11 @@ def pytest(code: int, output: str, tool: str = "pytest") -> ParseResult:
         return Status.PASSED, summary, []
     if code == 5:
         return Status.INCONCLUSIVE, "no tests were collected for the selection", diagnostics
+    broken = re.search(r"^ImportError while loading conftest '(?P<path>[^'\n]+)'", output, re.MULTILINE)
+    if code == 4 and broken and (module is None or "." in module):  # a missing top-level package may just not be installed
+        cause = re.findall(r"^E\s+(\S.*)$", output[broken.end():], re.MULTILINE)
+        return Status.FAILED, "a conftest.py cannot be imported, so no test ran", [Diagnostic(
+            tool=tool, path=broken.group("path"), message=f"cannot be imported: {cause[-1] if cause else 'see the output'}")]
     if code in (1, 2):
         if not diagnostics and locations:
             diagnostics = [Diagnostic(tool=tool, path=m.group("path"), line=int(m.group("line")), message=m.group("msg"))

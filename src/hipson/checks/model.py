@@ -50,6 +50,7 @@ class Diagnostic:
     code: str = ""
     severity: str = "error"
     node: str = ""  # test id that selects exactly this failure, when the tool has one
+    digest: str = ""  # of everything the tool printed about this failure; the message can be cut short
 
     def render(self) -> str:
         where = self.path
@@ -124,7 +125,7 @@ class CheckResult:
         if self.argv:
             data["argv"] = self.argv
         if self.diagnostics:
-            data["diagnostics"] = [{key: value for key, value in asdict(item).items() if key != "node" or value}
+            data["diagnostics"] = [{key: value for key, value in asdict(item).items() if key not in ("node", "digest") or value}
                                    for item in self.diagnostics]
         for key in ("tail", "fix", "note"):
             if getattr(self, key):
