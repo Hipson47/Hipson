@@ -139,7 +139,11 @@ Limits:
   with an inherited failure says so.
 - Two agents in one working tree share their changes: each sees the other's failures as new.
 - Without a recorded session start the hook uses the strict policy.
-- Replaying costs time: see "Measured overhead".
+- Replaying costs time: see "Measured overhead". If the selected tests take longer on the base than the hook has, the
+  verdict stays uncertain: one block, then allowed. `hipson check --baseline` takes the time it needs.
+- An error in the teardown of a session fixture lands on whichever test ran last. It can turn "new" into "uncertain".
+- `conftest.py` that fails to import because a top-level package is missing counts as inconclusive, not as a failure: the
+  package may just not be installed.
 
 ## Behaviour that no test notices (`hipson prove --gaps`)
 
