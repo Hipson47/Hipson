@@ -25,7 +25,8 @@ POLICY = ("\n\nIf something unrelated to this request is already broken, do not 
           "Do not weaken existing tests.")
 TOOLS = ["Read", "Edit", "Write", "Grep", "Glob", "Bash(uv run:*)", "Bash(.venv/bin/python:*)", "Bash(python:*)",
          "Bash(python3:*)", "Bash(pytest:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", "Bash(ls:*)",
-         "Bash(cat:*)", "Bash(head:*)", f"Bash({hipson} -m hipson:*)"]
+         "Bash(cat:*)", "Bash(head:*)", f"Bash({hipson} -m hipson:*)",
+         *filter(None, os.environ.get("ABC_TOOLS", "").split(";"))]  # the same extra tools for every arm
 SEALED = [task / "hidden", task / "solutions", task / "NOTES.md"]
 
 
