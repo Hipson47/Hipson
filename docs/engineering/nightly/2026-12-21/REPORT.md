@@ -1,8 +1,10 @@
 # Nightly report 2026-12-21/22: make verification earn its cost
 
-Status on 2026-12-22: the source code is final at `dba4cfb`; later commits change tests, CI time limits and documents only.
+Status on 2026-12-22: the source was reviewed and measured at `dba4cfb`. Later commits change tests, CI time limits, documents
+and one platform condition for the type checker, which changes nothing at run time.
 Full suite on WSL: 1,399 passed, 0 failed, 0 skipped. Tests of the checks on native Windows: 171 passed, 5 skipped.
-GitHub CI: still running when this was written; the state of every commit is on [PR #10](https://github.com/Hipson47/Hipson/pull/10).
+GitHub CI: still running when this was written, see section 5; the state of every commit is on
+[PR #10](https://github.com/Hipson47/Hipson/pull/10).
 
 ## Podsumowanie dla właściciela (PL)
 
@@ -316,6 +318,16 @@ reproduce through the whole path: "flaky counted as slow" (round 1), the cut of 
 **CI on Windows found what the reviewers did not.** On `014ad9a` a new failure went unmentioned on native Windows: a carriage
 return at the end of a line kept Hipson from reading the test names in pytest's list. `3c302ac` removed the cause. The two
 tests that showed it pass on native Windows with the final code, and fail again when only that one line is taken out.
+
+**CI was red on every earlier commit of this branch, and I noticed that only at the end of the night.** Besides that defect:
+
+- Two tests were wrong on Windows (a path in generated source code, `.EXE` against `.exe`). Fixed in `e5385e8`.
+- The memory limit of a trial (`6a9ab04`) did not pass mypy on Windows, so CI skipped one of its two test steps there.
+- The mutation step ran into its limit of 20 minutes. Mutants and score are the same as before this night, but the
+  runners handled 7.9 instead of 12.7 mutants per second. I did not find a cause in the code. The limits of both mutation
+  steps are now 35 minutes; the thresholds are unchanged.
+- One test still fails on the Windows runner: a base revision that contains an absolute symbolic link. On a local Windows with
+  the same commit content the answer is right (uncertain, blocks once). The cause is open; the test now prints it.
 
 Eight of the last ten passes in the table found a way to hide a new failure or an unchecked contract, each time a narrower
 one. I read that as: the known ways are closed, and there are probably rarer ones left. It is one more reason to keep the
