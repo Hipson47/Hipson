@@ -189,6 +189,20 @@ def compare(old: dict[str, Any], new: dict[str, Any]) -> tuple[list[str], list[s
     return differ.breaking, differ.other
 
 
+def _outside(document: Any) -> set[str]:
+    """References to other files, also below keywords that the rules do not compare."""
+    found, left = set(), [document]
+    while left:
+        node = left.pop()
+        if isinstance(node, dict):
+            if isinstance(node.get("$ref"), str) and not node["$ref"].startswith("#"):
+                found.add(node["$ref"])
+            left += node.values()
+        elif isinstance(node, list):
+            left += node
+    return found
+
+
 def not_compared(old: dict[str, Any], new: dict[str, Any]) -> str:
     """Why "no breaking changes" would say too much about these two documents; "" if they were read completely."""
     if old == new:
@@ -197,8 +211,8 @@ def not_compared(old: dict[str, Any], new: dict[str, Any]) -> str:
         return "it has no paths, so it is a part of a contract that is split over files"
     differ = _Differ(old, new)
     differ.run()
-    if differ.unread:
-        return f"{len(differ.unread)} reference(s) lead to other files or nowhere, e.g. {min(differ.unread)[:120]}"
+    if unread := differ.unread | _outside(old) | _outside(new):
+        return f"{len(unread)} reference(s) lead to other files or nowhere, e.g. {min(unread)[:120]}"
     return ""
 
 

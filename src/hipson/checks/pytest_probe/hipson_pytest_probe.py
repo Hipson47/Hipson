@@ -121,14 +121,12 @@ def _cut(text: str) -> str:
 
     What differs between two runs of the same code (parsers.normalize) must go before that: a hash cannot be cleaned.
     """
-    if len(text) <= LIMIT:
-        return text
     for root in sorted({TREE, os.path.realpath(TREE)}, key=len, reverse=True) if TREE else ():
         text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
     text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
     if "pytest-of-" in text:
         text = re.sub(r"(?<![^\s'\"])[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
-    return f"{text[:LIMIT]}... {hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]}"
+    return text if len(text) <= LIMIT else f"{text[:LIMIT]}... {hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]}"
 
 
 def _say(exc: BaseException) -> str:

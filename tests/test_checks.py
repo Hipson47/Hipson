@@ -343,6 +343,8 @@ def test_a_contract_split_over_files_is_never_reported_as_compared(tmp_path):
         "part": ({"components": document(old)["components"]}, {"components": document(less)["components"]}, "inconclusive"),
         "reference": (document(old, part), {**document(old, part), "info": {"title": "new"}}, "inconclusive"),
         "path": ({"paths": {"/orders": {"$ref": "orders.json"}}}, {"paths": {"/orders": {"$ref": "other.json"}}}, "inconclusive"),
+        "composed": (document({"id": {"allOf": [{"$ref": "a.json"}]}}), document({"id": {"allOf": [{"$ref": "b.json"}]}}),
+                     "inconclusive"),
         "whole": (document(old), {**document(old), "info": {"title": "new"}}, "passed"),
         "broken": (document(old), document(less), "failed"),
         "swagger": ({"swagger": "2.0", "paths": {"/orders": {"get": {"responses": {"200": {"schema": {"type": "string"}}}}}}},

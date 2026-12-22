@@ -650,6 +650,7 @@ REPORTS = {  # how a test fails, and the verdict when the last row changes
     "group": (f"raise ExceptionGroup('g', [ValueError({_CUT})])", "uncertain"),
     "message only": (f"pytest.fail({_CUT}, pytrace=False)", "uncertain"),
     "ellipsis character": ("raise ValueError(str(rows())[:12] + chr(0x2026))", "uncertain"),
+    "beside a teardown error": (f"pytest.fail({_CUT}, pytrace=False)", "uncertain"),
     "whole group": ("raise ExceptionGroup('g', [ValueError(str(rows()))])", "changed"),
     "dots in the source only": ("value: tuple[int, ...] = tuple(rows())\n    assert value == ()", "changed"),
 }
@@ -660,6 +661,9 @@ REPORTS = {  # how a test fails, and the verdict when the last row changes
 def test_a_message_cut_anywhere_in_the_report_is_uncertain(tmp_path, kind):
     statement, expected = REPORTS[kind]
     check = f"import reprlib\n\nimport pytest\nfrom shop.rows import rows\n\n\ndef test_rows():\n    {statement}\n"
+    if kind == "beside a teardown error":
+        check = check.replace("def test_rows():", "@pytest.fixture\ndef broken():\n    yield\n    assert False\n\n\n"
+                              "def test_rows(broken):")
     project = _shop(tmp_path, **{"shop/rows.py": ROWS, "tests/test_rows.py": check})
     _tidy(project)
     assert _compare(project)[1]["test_rows"] == ("inherited" if expected == "changed" else "uncertain")

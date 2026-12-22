@@ -104,6 +104,7 @@ class Outcome:
     examples: str = ""  # "" ordinary test, "yes" property test, "no" property test whose inputs cannot be listed
     failures: int = 1  # a test can fail itself and again in the teardown of a fixture
     said: str = ""  # parsers.failure_digest of the printed report, to compare with the run of the whole selection
+    shortened: bool = False  # one of its reports says that it left something out
 
 
 # ---------------------------------------------------------------------------- evidence
@@ -290,7 +291,8 @@ def _junit(path: Path, *trees: Path | str) -> dict[str, Outcome] | None:
                 found[key].status = "skipped"
     for key, texts in failures.items():
         raw = "\n\n".join(texts)
-        found[key] = Outcome(found[key].status, redact_text(raw), _digest(raw), failures=len(texts))
+        found[key] = Outcome(found[key].status, redact_text(raw), _digest(raw), failures=len(texts),
+                             shortened=any(_shortened(text) for text in texts))
     return found
 
 
@@ -516,7 +518,7 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return UNCERTAIN, f"{UNSTABLE}: alone and together with the other tests it gave different results"
     if (first.status, first.digest) != (now.status, now.digest):
         return CHANGED, "also fails on the base, but with a different failure"
-    if _shortened(now.evidence):
+    if now.shortened:
         return UNCERTAIN, "fails on the base too, but the message is shortened, so a further difference would not show"
     return INHERITED, "the same failure exists on the base (reproduced alone and with the other tests)"
 
