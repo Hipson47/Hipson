@@ -91,7 +91,7 @@ Checks run in tiers. Tier 0 is the integrity guard. Tier 1 holds static checks, 
 
 The same exit code 3 is used by `check`, `guard`, `prove` and `code` when git cannot read the repository (damaged,
 owned by another user, git missing), and by `guard` and `prove` when the base named with `--base` does not exist. In CI,
-fetch the base first: a shallow clone does not contain `origin/main`.
+fetch the base first (`fetch-depth: 0`): the shallow checkout of a pull request does not contain `origin/main`.
 
 Overall status follows a fixed precedence. `failed` beats everything. Any `inconclusive` or `unavailable` then makes the run inconclusive. `passed` comes next, then `skipped`, then `not_applicable`. Results are bound to a fingerprint of the tree. If the tree changes while checks run, the run is inconclusive. `--reuse` returns cached results only for an identical tree, base commit, plan and `--keep-going`. Only definite outcomes (passed, failed, not applicable) are cached, so a timeout, a missing tool or a tree change is retried on the next run. When no file changed against the base, `check` reports `not_applicable`, not `passed`, and says how to run everything (`--all` or `--mode deep`).
 

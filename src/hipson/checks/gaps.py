@@ -711,6 +711,8 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         stored = None
     resolved = gitutil.resolve_ref(project, base)
+    if resolved is None and base != "HEAD":
+        return result(Status.INCONCLUSIVE, "not-run", gitutil.unknown_base(base))
     if resolved and (refused := regression.foreign_base(project, resolved)):
         return result(Status.INCONCLUSIVE, "not-run", refused)
     changed = gitutil.changed_files(project, resolved) if resolved else []

@@ -25,6 +25,13 @@ def run_git(project: Path, *args: str, check: bool = False, timeout: int = TIMEO
     return completed
 
 
+def marked_root(path: Path) -> Path | None:
+    """The nearest folder that holds a repository, whether or not git can open it."""
+    here = path.resolve()
+    return next((folder for folder in (here, *here.parents) if os.path.isfile(folder / ".git") or any(
+        os.path.exists(folder / ".git" / name) for name in ("HEAD", "objects"))), None)
+
+
 def git_root(path: Path) -> Path | None:
     """Root of the repository, None outside of one. A repository that git cannot open (damaged, owned by another user,
     git not installed) is an error."""
@@ -35,8 +42,7 @@ def git_root(path: Path) -> Path | None:
         said = completed.stderr.decode("utf-8", "replace").strip()
     except (OSError, subprocess.SubprocessError) as exc:
         said = f"{type(exc).__name__}: {exc}"
-    here = path.resolve()
-    if any(os.path.exists(folder / ".git") for folder in (here, *here.parents)):
+    if marked_root(path) is not None:
         raise GitError(f"git could not open the repository: {said[:300]}")
     return None
 
@@ -55,6 +61,8 @@ def git_dir(project: Path) -> Path | None:
 def state_dir(project: Path) -> Path:
     """Per-worktree Hipson state inside the git dir (never tracked, never in the working tree)."""
     base = git_dir(project)
+    if base is None and os.path.isdir(project / ".git" / "objects"):  # git cannot open it: `disable` still finds its records
+        base = project / ".git"
     path = (base / "hipson") if base else (project / ".hipson" / "state")
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -71,6 +79,8 @@ def resolve_ref(project: Path, ref: str) -> str | None:
     completed = run_git(project, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
     if completed.returncode != 0:
         git_root(project)  # raises if the repository is the problem, not the revision
+        if ref == "HEAD" and run_git(project, "rev-parse", "--verify", "--quiet", ref).returncode == 0:
+            raise GitError("git could not read the commit that HEAD names")
         return None
     return completed.stdout.decode().strip()
 

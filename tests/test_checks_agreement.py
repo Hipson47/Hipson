@@ -50,7 +50,7 @@ COMMANDS = ("check",), ("check", "--plan"), ("check", "--baseline"), ("guard",),
     "code", "impact")
 
 
-@each("index", "HEAD", "owner")
+@each("index", "HEAD", "commit", "owner")
 def test_a_repository_that_git_cannot_read_is_not_an_unchanged_tree(tmp_path, damaged):
     project = _repo(tmp_path, FILES)
     _hook(project, "session-start")
@@ -60,6 +60,8 @@ def test_a_repository_that_git_cannot_read_is_not_an_unchanged_tree(tmp_path, da
         (tmp_path / "gitconfig").touch()
         other = {"GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_CONFIG_NOSYSTEM": "1",
                  "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+    elif damaged == "commit":
+        (project / ".git/HEAD").write_text("1" * 40 + "\n", encoding="utf-8")
     else:
         (project / ".git" / damaged).write_bytes(b"damaged")
     with patch.dict(os.environ, other):
@@ -88,11 +90,26 @@ def test_without_a_repository_or_a_commit_there_is_nothing_to_compare_with(tmp_p
     _git(tmp_path, "init", "-q")
     for command in (("guard",), ("prove",), ("prove", "--gaps")):
         assert _cli(tmp_path, command=command)[0] == 0, command
+    inner = tmp_path / "outer/inner"
+    (inner.parent / ".git").mkdir(parents=True)  # an empty folder is no damaged repository
+    inner.mkdir()
+    with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(tmp_path / "outer")}):
+        assert gitutil.marked_root(inner) == tmp_path.resolve()
+
+
+def test_disable_works_in_a_repository_that_git_cannot_open(tmp_path):
+    project = _repo(tmp_path, FILES)
+    assert _cli(project, command=("enable", "--client", "claude"))[0] == 0
+    (project / ".git/config").write_text("[damaged", encoding="utf-8")
+    assert _cli(project / "shop", command=("check",))[0] == 3
+    code, text = _cli(project / "shop", command=("disable",))
+    assert code == 0 and not (project / ".claude/settings.local.json").exists(), text
+    assert not (project / ".claude/skills/hipson-verify/SKILL.md").exists() and not (project / ".hipson").exists(), text
 
 
 def test_a_named_base_that_does_not_exist_is_not_a_pass(tmp_path):
     project = _repo(tmp_path, FILES)
-    for command in (("check", "--only", "integrity.guard"), ("guard",), ("prove",), ("prove", "--gaps")):
+    for command in (("check", "--only", "integrity.guard"), ("guard",), ("prove",), ("prove", "--gaps"), ("prove", "--gap", "g123456")):
         code, text = _cli(project, "--base", "origin/main", command=command)
         assert code == 3 and "unknown base revision origin/main; in a shallow clone, fetch it first" in text, (command, code, text)
 

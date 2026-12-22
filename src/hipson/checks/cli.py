@@ -22,9 +22,15 @@ from hipson.checks.model import Status
 EXIT = {"passed": 0, "not_applicable": 0, "skipped": 0, "failed": 1, "inconclusive": 3, "unavailable": 3}
 
 
-def project_root(value: str) -> Path:
+def project_root(value: str, *, damaged: bool = False) -> Path:
+    """With `damaged`, a repository that git cannot open is accepted as well."""
     path = Path(value).resolve()
-    root = gitutil.git_root(path)
+    try:
+        root = gitutil.git_root(path)
+    except gitutil.GitError:
+        if not damaged:
+            raise
+        root = gitutil.marked_root(path)
     return root.resolve() if root else path
 
 
@@ -205,11 +211,10 @@ def command_enable(args: argparse.Namespace) -> int:
     return 0 if not result.get("errors") else 1
 
 
-@_needs_git
 def command_disable(args: argparse.Namespace) -> int:
     from hipson.checks import activate
 
-    project = project_root(args.project)
+    project = project_root(args.project, damaged=True)  # the way out must work when nothing else does
     result = activate.disable(project, dry_run=args.dry_run)
     _emit(result, args.json, activate.render(result))
     return 0 if not result.get("errors") else 1
