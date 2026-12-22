@@ -178,6 +178,7 @@ def test_the_stop_hook_asks_about_gaps_once_and_only_when_enabled(tmp_path):
     assert "decision" not in _hook(project, "stop")
     asked = _hook(project, "stop", surface_gaps=True)
     assert asked["decision"] == "block" and "not a bug report" in asked["reason"]
+    assert "one complete answer to their task" in asked["reason"]
     assert re.search(r"g[0-9a-f]{6} \[cache\] shop/notes.py", asked["reason"])
     again = _hook(project, "stop", surface_gaps=True)
     assert "decision" not in again and "passed" in again["systemMessage"]
