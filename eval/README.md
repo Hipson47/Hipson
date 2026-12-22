@@ -52,4 +52,4 @@ Scoring is identical for every arm and happens after the agent finishes:
 - `hipson check --mode deep`;
 - the diff.
 
-The results of the 2026-12-20/21 runs are in `docs/engineering/nightly/2026-12-20/REPORT.md`. The sample is small: read it as a smoke-level comparison, not as a benchmark.
+The results of the 2026-12-20/21 runs are in `docs/engineering/nightly/2026-12-20/REPORT.md`, those of 2026-12-21/22 in `docs/engineering/nightly/2026-12-21/REPORT.md`. The samples are small: read them as a smoke-level comparison, not as a benchmark.

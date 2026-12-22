@@ -138,6 +138,7 @@ Limits:
 - A test that fails for an old reason is blind to anything new that produces exactly the same failure. Every report
   with an inherited failure says so. If the message marks that it left something out ("...", "…", "and 3 more exceptions"),
   the verdict is uncertain: one block. A helper or `__repr__` that leaves a value out without a mark hides the difference.
+  `...` in a source line of an exception group's traceback counts as such a mark, so an unchanged failure can be uncertain.
 - Two agents in one working tree share their changes: each sees the other's failures as new.
 - Without a recorded session start the hook uses the strict policy.
 - Replaying costs time: see "Measured overhead". If the selected tests take longer on the base than the hook has, the
@@ -300,10 +301,10 @@ These numbers were measured locally on WSL Ubuntu (Hipson on Python 3.13, fixtur
 | plan construction on Hipson | ~38 ms (`check --plan` 0.19 s wall incl. interpreter start) |
 | Stop hook, no change since session start | 0.17 s, silent |
 | Session start hook (2026-12-22) | 0.07 s |
-| Stop hook, first stop after a change, green Python fixture (2026-12-22, median of 4) | 3.8 s; 6.9 s before 2026-12-21 |
+| Stop hook, first stop after a change, green Python fixture (2026-12-22, median of 4) | 3.8 s; 6.8 s before 2026-12-21 |
 | the same with `--stop-policy baseline` | 3.9 s |
-| the same with `--surface-gaps` as well | 10.2 s, asks once |
-| Stop hook, first stop, suite already red on the base (2026-12-22, median of 4) | 7.3 s `strict`, 12.1 s `baseline`, 18.4 s with `--surface-gaps` |
+| the same with `--surface-gaps` as well | 10.1 s, asks once |
+| Stop hook, first stop, suite already red on the base (2026-12-22, median of 4) | 7.1 s `strict`, 12.0 s `baseline`, 18.3 s with `--surface-gaps` |
 | Stop hook, repeated on the same tree (2026-12-22) | 0.11 s (cached result) |
 | Stop hook inside a real Claude Code session on the Python fixture (A/B/C eval, fast mode, passing) | 6.9–8.8 s per stop |
 | `check --mode deep` on the Python fixture | 8–11 s |
