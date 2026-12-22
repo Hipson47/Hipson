@@ -24,15 +24,15 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from hipson.checks import gitutil, toolchain
+from hipson.checks import gitutil, parsers, toolchain
 from hipson.checks.model import CheckResult, Diagnostic, Status
 from hipson.checks.profile import Component, detect, is_test_path
 
 TIMEOUT = 900
 PROBE = "hipson_pytest_probe"
 PROBE_DIR = Path(__file__).with_name("pytest_probe")
-_FAILED_NODE = re.compile(r"^(?:FAILED|ERROR) (\S+)", re.MULTILINE)
-_PASSED_NODE = re.compile(r"^PASSED (\S+)", re.MULTILINE)
+_FAILED_NODE = re.compile(rf"^(?:FAILED|ERROR) ({parsers.NODE})", re.MULTILINE)
+_PASSED_NODE = re.compile(rf"^PASSED ({parsers.NODE})", re.MULTILINE)
 _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) \S+.*$", re.MULTILINE)
 # A failure that only says "this name/module does not exist yet" shows the test needs new code, not that it
 # detects a defect in existing behaviour.

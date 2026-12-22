@@ -38,10 +38,11 @@ def generic(code: int, output: str, tool: str) -> ParseResult:
 # ---------------------------------------------------------------- pytest (+ Hypothesis / Schemathesis)
 
 _PYTEST_SUMMARY = re.compile(r"^=*\s*(?P<body>\d+ \w+(?: \w+)?(?:, \d+ \w+(?: \w+)?)*)\s+in [\d.]+s", re.MULTILINE)
-_PYTEST_SHORT = re.compile(r"^(FAILED|ERROR) (?P<node>\S+?(?:\[[^\]\n]*\])?)(?: - (?P<msg>.*))?$", re.MULTILINE)
+NODE = r"(?:[^\s\[]+(?:\[[^\n]*?\])?|\S+)(?= - |$)"  # parameters can contain spaces and brackets: test_x[a[0] + 1]
+_PYTEST_SHORT = re.compile(rf"^(FAILED|ERROR) (?P<node>{NODE})(?: - (?P<msg>.*))?$", re.MULTILINE)
 _PYTEST_SUBTEST = re.compile(  # pytest 9 and the pytest-subtests plugin, which prints the label first
     r"^(?P<before>[\[(][^\n]{0,300}[\])] )?SUBFAIL(?:ED)?(?P<after>[\[(][^\n]{0,300}?[\])])? "
-    r"(?P<node>[^\s:]+\.py::\S+?(?:\[[^\]\n]*\])?)(?: - (?P<msg>.*))?$", re.MULTILINE)
+    rf"(?P<node>[^\s:]+\.py::{NODE})(?: - (?P<msg>.*))?$", re.MULTILINE)
 _SOME_PASSED = re.compile(r"\b[1-9]\d* (?:\w+ )?passed\b")
 _PY_LOCATION = re.compile(r"^(?P<path>[\w./\\-]+\.py):(?P<line>\d+): (?P<msg>.+)$", re.MULTILINE)
 

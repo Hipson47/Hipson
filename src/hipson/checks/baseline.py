@@ -56,6 +56,7 @@ CACHE_SECONDS = 3600  # a base result can also depend on the clock or a service
 MAX_NODES = 40  # above this the change (or the environment) broke the suite broadly; replaying it all says little
 STATIC = ("ruff", "mypy", "pyright", "tsc", "eslint")  # their diagnostics state the whole finding
 OUTSIDE = "hipson: this run also failed outside its tests: "
+COUNT = "hipson: failing tests: "
 RELATIVE = ("integrity", "openapi-diff", "schemathesis-rejects")  # these already report only what the change did
 NEW, CHANGED, INHERITED, UNCERTAIN = "new", "changed", "inherited", "uncertain"
 
@@ -560,6 +561,10 @@ def _compare_pytest(spec: CheckSpec, result: CheckResult, project: Path, plan: P
     beside = [replace(item(spec.id, UNCERTAIN, f"the run also failed outside its tests: {redact_text(outside)}"),
                       command="", digest=_digest(outside),
                       unlisted=bool(re.search(r"interrupted|stopped before", outside)))] if outside else []
+    count = next((line.partition(COUNT)[2] for line in reversed(result.tail.splitlines()) if line.startswith(COUNT)), "")
+    if nodes and count.isdigit() and int(count) > len(nodes):  # e.g. a file name with a space
+        lost = f"{int(count) - len(nodes)} more failing test(s) could not be read from the output of pytest"
+        beside.append(replace(item(spec.id, UNCERTAIN, lost), command="", digest=_digest(lost), unlisted=True))
     if not nodes:
         said = "; ".join(found.render() for found in result.diagnostics[:3]) or result.summary
         return beside or [replace(item(spec.id, UNCERTAIN, "the failure names no test"), evidence=redact_text(said)[:300],

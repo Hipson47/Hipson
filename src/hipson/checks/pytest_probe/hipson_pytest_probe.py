@@ -4,6 +4,7 @@ It reports what pytest's own output leaves open:
 
 - outside: the run failed, or stopped early, for a reason that is no test (coverage threshold, session hook, `-x`).
   Printed as the last line, so a run without a report file says it too;
+- how many tests failed, because an unusual test id can be unreadable in pytest's list. Also printed;
 - foreign: a module that was loaded from HIPSON_PROBE_FOREIGN instead of the tree under test. An editable install of
   the current tree could otherwise make a run "on the base" test the new code;
 - tests: which tests are property tests and, with HIPSON_PROBE_COLLECT, every failing input. A property test that
@@ -79,9 +80,11 @@ def pytest_sessionfinish(session: Any) -> Any:
     session.exitstatus = session.exitstatus or before
     if hasattr(session.config, "workerinput"):  # an xdist worker; the controller reports
         return
-    if reasons:
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        if reporter is not None:
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        if _failures:
+            reporter.write_line(f"hipson: failing tests: {len(set(_failures))}")
+        if reasons:
             reporter.write_line(f"hipson: this run also failed outside its tests: {'; '.join(reasons)}")
     if OUT:
         Path(OUT).write_text(json.dumps({"tests": _tests, "outside": "; ".join(reasons), "foreign": _foreign()}),

@@ -405,6 +405,24 @@ def test_a_piece_without_which_the_tests_never_finish_is_noticed_soon(tmp_path):
 
 
 @_project_python
+def test_slow_tests_that_check_nothing_are_not_taken_for_a_hang(tmp_path):
+    slow = "import time\nfrom shop.slow import f\n\n\ndef test_f():\n    time.sleep(2.5)\n    assert f(1)\n"
+    project = _repo(tmp_path, {**GREEN, "shop/slow.py": "def f(x):\n    return x + 1\n", "tests/test_slow.py": slow})
+    _edit(project, "shop/slow.py", "x + 1", "x + 2")
+    with patch.object(gaps, "HANG_SECONDS", 2.0):
+        found = gaps.find(project, budget=60)
+        assert [item["verdict"] for item in found["pieces"]] == ["unnoticed"], found
+        proven = gaps.prove_gap(project, found["pieces"][0]["id"], ["tests/test_slow.py"], timeout=2)
+        assert proven["status"] == "inconclusive", proven
+    stopped = regression.Run(code=None, output="", timed_out=True)
+    for control in (stopped, regression.Run(code=1, output="")):  # no time left for the control run, or it fails
+        with patch.object(gaps._Copies, "run", lambda _self, _component, _tests, change, _limit, control=control, **_:
+                          control if change is None else stopped):
+            found = gaps.find(project, budget=60)
+        assert [item["verdict"] for item in found["pieces"]] == ["not-run"] and found["status"] == "inconclusive", found
+
+
+@_project_python
 def test_a_piece_without_which_the_memory_would_fill_up_is_stopped(tmp_path):
     if not sys.platform.startswith("linux"):
         return  # the limit is only enforced there; the time limit applies everywhere

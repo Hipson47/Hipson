@@ -41,7 +41,7 @@ from hipson.redaction import redact_text
 SCHEMA = "hipson.gaps/1"
 STATE_FILE = "gaps.json"
 MAX_PIECES = 16
-MAX_MEMORY = 4 * 2 ** 30  # bytes for one trial; the tests also run with it in an unchanged copy
+MAX_MEMORY = 4 * 2 ** 30  # bytes for one trial, less beside many others; the control run has the same limit
 HANG_SECONDS = 10.0  # tests that take this long and five times as long as with the piece are stopped: they noticed
 MAX_COPY_FILES = 20_000
 VALIDATION, PERSISTENCE, ORDERING, CACHE, LOGIC = "validation", "persistence", "ordering", "cache", "logic"
@@ -536,11 +536,11 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
     except (OSError, RuntimeError) as exc:
         return f"the tree could not be copied: {exc}"
     try:
-        copies.memory = MAX_MEMORY
+        copies.memory = min(MAX_MEMORY, 3 * MAX_MEMORY // workers)
         foreign: list[str] = []
         failing: dict[str, list[tuple[Piece, str]]] = {root: [] for root in components}
 
-        usual: dict[tuple[str, ...], float] = {}  # seconds the tests take in an unchanged copy
+        usual: dict[tuple[str, ...], float] = {}  # seconds the tests take in an unchanged copy, if they pass there
 
         def attempt(item: Piece, component: Component, tests: list[str]) -> tuple[regression.Run, bool]:
             """The run without the piece, and whether it hangs: undoing the line that ends a loop never finishes."""
@@ -551,8 +551,8 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
                 if run.timed_out and left > limit:
                     if key not in usual:
                         begun = time.monotonic()
-                        copies.run(component, tests, None, max(1.0, deadline - begun))
-                        usual[key] = time.monotonic() - begun
+                        control = copies.run(component, tests, None, max(1.0, deadline - begun))
+                        usual[key] = time.monotonic() - begun if control.code == 0 else float("inf")
                     if 5 * usual[key] <= limit:
                         return run, True
                 elif not run.code or not _only_timing(run):  # a slow moment is not a test that notices the change
@@ -578,7 +578,7 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
                 item.verdict = "unnoticed"
                 item.detail = f"without it {len(run.passed)} test(s) in {len(tests)} file(s) still pass"
             elif run.code is None:
-                item.detail = "the tests did not finish" if deadline - time.monotonic() <= 1 else "no test runner"
+                item.detail = "the tests did not finish" if run.timed_out else "no test runner"
             elif _only_timing(run):
                 item.detail = "only a time limit or an unstable test failed without it"
             elif regression.interface_only(run):
@@ -735,8 +735,12 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
     except (OSError, RuntimeError) as exc:
         return result(Status.INCONCLUSIVE, "not-run", f"the tree could not be copied: {exc}")
     try:
+        copies.memory = MAX_MEMORY
         begun = time.monotonic()
         now = copies.run(component, tests, None, timeout, first_failure=False)
+        if now.code and "MemoryError" in now.output:  # these tests need more
+            copies.memory, begun = 0, time.monotonic()
+            now = copies.run(component, tests, None, timeout, first_failure=False)
         limit = min(timeout, max(HANG_SECONDS, 5 * (time.monotonic() - begun)))
         without = copies.run(component, tests, (live.path, live.mutated), limit, first_failure=False) if live else None
     finally:
@@ -745,7 +749,7 @@ def prove_gap(project: Path, gap: str, tests: list[str], base: str = "HEAD", *, 
                 "example": _example(now if now.code else without)}
     if now.foreign or (without is not None and without.foreign):
         return result(Status.INCONCLUSIVE, "not-run", f"the test imports {now.foreign} (outside the copy)", **evidence)
-    if now.code == 0 and without is not None and without.timed_out:
+    if now.code == 0 and without is not None and without.timed_out and limit < timeout:
         return result(Status.PASSED, "covered", "the test passes now and does not finish without this piece", **evidence)
     if now.code is None or (without is not None and without.code is None):
         return result(Status.INCONCLUSIVE, "not-run", "the tests did not finish", **evidence)

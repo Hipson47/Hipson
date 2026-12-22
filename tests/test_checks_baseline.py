@@ -221,6 +221,21 @@ def test_an_interrupted_run_is_not_an_old_failure(tmp_path):
 
 
 @_project_python
+def test_a_new_failure_with_an_unusual_name_is_not_hidden_behind_an_old_one(tmp_path):
+    old = "import shop.pricing\n\n\ndef test_old():\n    assert 1 == 2\n"
+    odd = "import pytest\nfrom shop.pricing import total\n\n\n@pytest.mark.parametrize('text', ['a[0] + 1', 'b - c'])\n" \
+          "def test_total(text):\n    assert total(2, 5) == 10\n"
+    for number, name in enumerate(("tests/test_b.py", "tests/more tests/test_b.py")):
+        (tmp_path / str(number)).mkdir()
+        project = _repo(tmp_path / str(number), {**FILES, "tests/test_stock.py": "\n", "tests/test_pricing.py": "\n",
+                                                 "tests/test_a.py": old, name: odd})
+        answer = _first_stop(project, lambda project=project: _edit(project, "shop/pricing.py", "qty * price", "qty + price"))
+        assert answer.get("decision") == "block", (name, answer)
+        expected = "2 more failing test(s) could not be read" if " " in name else "test_total[a[0] + 1]"
+        assert expected in answer["reason"], answer
+
+
+@_project_python
 def test_a_failure_that_only_differs_below_its_first_line_is_not_the_old_one(tmp_path):
     state = "SEEN = ['a']\n\n\ndef visit(name):\n    return None\n\n\ndef check():\n" \
             "    raise ValueError('invalid settings:\\n  field ' + SEEN[-1])\n"
