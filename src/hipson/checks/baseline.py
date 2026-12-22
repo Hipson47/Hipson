@@ -469,7 +469,8 @@ def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[st
 
 
 UNSTABLE = "unstable on the base"
-_SHORTENED = re.compile(r"\[\d+ chars\]|\[truncated\]\.\.\.|\bDiff is \d+ characters long")  # unittest, where a class sets maxDiff
+_SHORTENED = re.compile(  # unittest where a class sets maxDiff, exception groups, reprlib, numpy, older pytest versions
+    r"\[\d+ chars\]|\bDiff is \d+ characters long|\band \d+ more exceptions?\b|^E\b[^\n]*?(?:\.\.\.|\bUse -v+ to get )", re.MULTILINE)
 
 
 def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:

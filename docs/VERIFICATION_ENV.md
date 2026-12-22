@@ -136,7 +136,8 @@ trees are run through the same generated inputs and the sets of failing inputs a
 Limits:
 
 - A test that fails for an old reason is blind to anything new that produces exactly the same failure. Every report
-  with an inherited failure says so.
+  with an inherited failure says so. If the output marks that it left something out ("...", "and 3 more exceptions"), the
+  verdict is uncertain: one block. A helper or `__repr__` that leaves a value out without a mark hides the difference.
 - Two agents in one working tree share their changes: each sees the other's failures as new.
 - Without a recorded session start the hook uses the strict policy.
 - Replaying costs time: see "Measured overhead". If the selected tests take longer on the base than the hook has, the

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -114,6 +115,11 @@ def _foreign() -> str:
 
 # ---------------------------------------------------------------------------- all failing inputs of property tests
 
+def _cut(text: str) -> str:
+    """Long values are cut, but two that differ only behind the cut must stay different."""
+    return text if len(text) <= LIMIT else f"{text[:LIMIT]}... {hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]}"
+
+
 def _wrap(inner: Any) -> Any:
     from hypothesis.errors import HypothesisException
 
@@ -122,14 +128,14 @@ def _wrap(inner: Any) -> Any:
     @functools.wraps(inner)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         record = _tests.setdefault(_current[0], {"supported": True, "inputs": [], "failures": []})
-        shown = ", ".join(f"{name}={value!r}" for name, value in sorted(kwargs.items()))[:LIMIT]
+        shown = _cut(", ".join(f"{name}={value!r}" for name, value in sorted(kwargs.items())))
         record["inputs"].append(shown)
         try:
             return inner(*args, **kwargs)
         except HypothesisException:  # assume(), health checks and the like steer the generation
             raise
         except failures as exc:
-            record["failures"].append([shown, f"{type(exc).__name__}: {exc}"[:LIMIT]])
+            record["failures"].append([shown, _cut(f"{type(exc).__name__}: {exc}")])
             return None
 
     return wrapper

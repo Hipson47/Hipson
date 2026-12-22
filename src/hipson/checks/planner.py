@@ -60,7 +60,9 @@ def _owned(changed: list[str], component: Component, components: list[Component]
     return owned
 
 
-_API_DOCUMENT = re.compile(r"""["'](?:openapi|swagger)["']\s*:\s*["']?\d|^\ufeff?(?:openapi|swagger)\s*:\s*["']?\d""", re.MULTILINE)
+_API_DOCUMENT = re.compile(  # or a part of one that is split over files
+    r"""["'](?:openapi|swagger)["']\s*:\s*["']?\d|["']paths["']\s*:\s*\{\s*["']/|["']components["']\s*:\s*\{"""
+    r"""|^\ufeff?(?:(?:openapi|swagger)\s*:\s*["']?\d|(?:paths|components)\s*:)""", re.MULTILINE)
 
 
 def _is_contract(project: Path, base: str, path: str) -> bool:

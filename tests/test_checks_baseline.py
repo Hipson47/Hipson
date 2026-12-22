@@ -240,10 +240,16 @@ def test_a_second_wrong_value_in_a_long_unittest_message_is_not_hidden(tmp_path)
     page = "def page():\n    return 'old title' + ' ' + 'x' * 1500 + ' total: 555 ' + 'y' * 1500\n"
     test = "import unittest\nfrom shop.page import page\n\n\nclass TestPage(unittest.TestCase):\n{}    def test_page(self):\n" \
            "        self.assertEqual(page(), 'title' + ' ' + 'x' * 1500 + ' total: 100 ' + 'y' * 1500)\n"
-    for name, setting in (("plain", ""), ("limited", "    maxDiff = 80\n\n")):
+    many = "import pytest\nfrom shop.page import page\n\n\ndef test_group():\n" \
+           "    raise ExceptionGroup('all', [ValueError(n) for n in range(25)] + [ValueError(page()[1520:1524])])\n"
+    short = "import reprlib\nfrom shop.page import page\n\n\ndef test_short():\n" \
+            "    assert not page(), reprlib.repr(['a', 1, 2, 3, 4, 5, page()])\n"
+    for name, setting in (("plain", ""), ("limited", "    maxDiff = 80\n\n"), ("group", many), ("short", short)):
+        if name == "group" and sys.version_info < (3, 11):
+            continue
         (tmp_path / name).mkdir()
         project = _repo(tmp_path / name, {**FILES, "tests/test_stock.py": "\n", "tests/test_pricing.py": "\n",
-                                          "shop/page.py": page, "tests/test_page.py": test.format(setting)})
+                                          "shop/page.py": page, "tests/test_page.py": setting if len(setting) > 99 else test.format(setting)})
         answer = _first_stop(project, lambda project=project: _edit(project, "shop/page.py", "555", "999"))
         assert answer.get("decision") == "block", (name, answer)
 
