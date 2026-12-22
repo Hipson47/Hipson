@@ -644,6 +644,58 @@ def test_values_that_pytest_would_shorten_are_compared(tmp_path):
     assert _compare(project)[1]["test_rows"] == "changed"
 
 
+ROWS = "def rows():\n    return [1, 2, 3, 4, 5, 6, 7, 8, 9]\n"
+_CUT = "reprlib.repr(rows())"
+REPORTS = {  # how a test fails, and the verdict when the last row changes
+    "group": (f"raise ExceptionGroup('g', [ValueError({_CUT})])", "uncertain"),
+    "message only": (f"pytest.fail({_CUT}, pytrace=False)", "uncertain"),
+    "ellipsis character": ("raise ValueError(str(rows())[:12] + chr(0x2026))", "uncertain"),
+    "whole group": ("raise ExceptionGroup('g', [ValueError(str(rows()))])", "changed"),
+    "dots in the source only": ("value: tuple[int, ...] = tuple(rows())\n    assert value == ()", "changed"),
+}
+
+
+@each(*REPORTS)
+@_project_python
+def test_a_message_cut_anywhere_in_the_report_is_uncertain(tmp_path, kind):
+    statement, expected = REPORTS[kind]
+    check = f"import reprlib\n\nimport pytest\nfrom shop.rows import rows\n\n\ndef test_rows():\n    {statement}\n"
+    project = _shop(tmp_path, **{"shop/rows.py": ROWS, "tests/test_rows.py": check})
+    _tidy(project)
+    assert _compare(project)[1]["test_rows"] == ("inherited" if expected == "changed" else "uncertain")
+    _edit(project, "shop/rows.py", "8, 9]", "8, 999]")
+    assert _compare(project)[1]["test_rows"] == expected
+
+
+INPUTS = """import reprlib
+from hypothesis import given, strategies as st
+from shop.rows import rows
+
+
+class Box:
+    pass
+
+
+@given(st.sampled_from([0, 1, 2]).map(lambda n: (n, "x" * 2100, Box())))
+def test_inputs(value):
+    if value[0] == 0:
+        raise ValueError("old")
+    if value[0] == 2:
+        raise %s
+"""
+
+
+@each(("ExceptionGroup('g', [ValueError(str(rows()))])", "changed"), ("ValueError(reprlib.repr(rows()))", "uncertain"))
+@_project_python
+def test_a_later_failing_input_is_compared_by_all_it_says(tmp_path, raised, expected):
+    # the first input fails as before; Box prints its address, behind the cut of a long input
+    project = _shop(tmp_path, **{"shop/rows.py": ROWS, "tests/test_inputs.py": INPUTS % raised})
+    _tidy(project)
+    assert _compare(project)[1]["test_inputs"] == ("inherited" if expected == "changed" else "uncertain")
+    _edit(project, "shop/rows.py", "8, 9]", "8, 999]")
+    assert _compare(project)[1]["test_inputs"] == expected
+
+
 @each(("retry in 10s", "retry in 70s"), ("mask 0xdeadbeef", "mask 0xdeadbee0"),
                                            ("error on line 7", "error on line 9"))
 @_project_python

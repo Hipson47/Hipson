@@ -332,6 +332,33 @@ def test_openapi_diff_check_compares_against_the_base_revision(tmp_path):
     assert result.status is Status.FAILED and "1 breaking" in result.summary
 
 
+def test_a_contract_split_over_files_is_never_reported_as_compared(tmp_path):
+    def document(fields, reference="#/components/schemas/Order"):
+        return {"openapi": "3.1.0", "paths": {"/orders": {"get": {"responses": {"200": {"content": {"application/json": {
+            "schema": {"$ref": reference}}}}}}}}, "components": {"schemas": {"Order": {"properties": fields}}}}
+
+    old, less = {"id": {"type": "integer"}, "email": {"type": "string"}}, {"id": {"type": "string"}}
+    part = "openapi-parts.json#/components/schemas/Order"
+    cases = {
+        "part": ({"components": document(old)["components"]}, {"components": document(less)["components"]}, "inconclusive"),
+        "reference": (document(old, part), {**document(old, part), "info": {"title": "new"}}, "inconclusive"),
+        "path": ({"paths": {"/orders": {"$ref": "orders.json"}}}, {"paths": {"/orders": {"$ref": "other.json"}}}, "inconclusive"),
+        "whole": (document(old), {**document(old), "info": {"title": "new"}}, "passed"),
+        "broken": (document(old), document(less), "failed"),
+        "swagger": ({"swagger": "2.0", "paths": {"/orders": {"get": {"responses": {"200": {"schema": {"type": "string"}}}}}}},
+                    {"swagger": "2.0", "paths": {"/orders": {"get": {"responses": {"200": {"schema": {"type": "integer"}}}}}}},
+                    "failed"),
+    }
+    project = _repo(tmp_path, {f"{name}.json": json.dumps(before) for name, (before, _, _) in cases.items()})
+    for name, (_, after, expected) in cases.items():
+        spec = CheckSpec(id=name, kind="contract", tier=1, component=".", reason="", internal="openapi-diff",
+                         scope=[f"{name}.json"], cwd=str(project))
+        assert contracts.openapi_diff_result(spec, project, "HEAD").status is Status.PASSED, name  # nothing changed
+        (project / f"{name}.json").write_text(json.dumps(after), encoding="utf-8")
+        result = contracts.openapi_diff_result(spec, project, "HEAD")
+        assert result.status.value == expected, (name, result.summary)
+
+
 # ---------------------------------------------------------------- runner
 
 

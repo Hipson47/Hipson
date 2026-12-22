@@ -136,8 +136,8 @@ trees are run through the same generated inputs and the sets of failing inputs a
 Limits:
 
 - A test that fails for an old reason is blind to anything new that produces exactly the same failure. Every report
-  with an inherited failure says so. If the output marks that it left something out ("...", "and 3 more exceptions"), the
-  verdict is uncertain: one block. A helper or `__repr__` that leaves a value out without a mark hides the difference.
+  with an inherited failure says so. If the message marks that it left something out ("...", "…", "and 3 more exceptions"),
+  the verdict is uncertain: one block. A helper or `__repr__` that leaves a value out without a mark hides the difference.
 - Two agents in one working tree share their changes: each sees the other's failures as new.
 - Without a recorded session start the hook uses the strict policy.
 - Replaying costs time: see "Measured overhead". If the selected tests take longer on the base than the hook has, the
@@ -331,6 +331,8 @@ prove with `hipson prove --gap` that a newly written test detects the bug. A per
 - Stop hooks are cooperative. An agent or a user can ignore a block after three attempts, edit settings or run
   outside the hook. The guard and statuses make that visible; they do not enforce it.
 - Pattern-based guard rules are heuristics. They can miss creative weakening, for example narrower Hypothesis strategies or a changed helper function, and an intended change needs an acknowledgement. Weaker assertions are compared for Python only; for other languages the guard counts assertion lines.
+- `api.openapi-diff` does not follow references to other files. A contract that is split over files is "inconclusive", not
+  passed; compare the bundled document.
 - A contract selects a component when a file of the component names it. A change of the producer alone does not select its consumers.
 - Schemathesis runs statelessly. Operations that need prior state (an existing order, a known SKU) are only
   covered by the drift check and by tests.

@@ -314,11 +314,12 @@ def _run_nodes(spec: CheckSpec, tree: Path, nodes: list[str], timeout: float, *,
                 "-o", "junit_family=xunit2", "-o", "junit_logging=no", f"--junitxml={report}",
                 *(["--hypothesis-seed=0"] if has.get("hypothesis") else []), *(["-n0"] if has.get("xdist") else [])]
         env = {**runner.environment(spec), "HYPOTHESIS_STORAGE_DIRECTORY": str(Path(directory) / "hypothesis"),
-               "HIPSON_PROBE_OUT": str(probe), "HIPSON_PROBE_COLLECT": "" if collect is None else "1"}
+               "HIPSON_PROBE_OUT": str(probe), "HIPSON_PROBE_COLLECT": "" if collect is None else "1",
+               "HIPSON_PROBE_TREE": str(tree)}
         if current is not None:  # an editable install must not make the base run import the current tree
             paths = regression.import_paths(python, current, tree, spec.component) if python else [str(tree / spec.component)]
             env["PYTHONPATH"] = os.pathsep.join([*paths, env["PYTHONPATH"]])
-            env |= {"HIPSON_PROBE_FOREIGN": str(current), "HIPSON_PROBE_TREE": str(tree)}
+            env["HIPSON_PROBE_FOREIGN"] = str(current)
         code, output, error = runner.run_process([*argv, *nodes], cwd=spec.cwd, timeout=timeout, env=env)
         if error == "timeout":
             return None, TIMED_OUT
@@ -435,13 +436,14 @@ def _base_outcomes(spec: CheckSpec, project: Path, tree: Path, nodes: list[str],
     return found, ""
 
 
-def _failing_examples(record: dict[str, Any] | None, tree: Path) -> tuple[str, Counter[str]] | None:
+def _failing_examples(record: dict[str, Any] | None, tree: Path) -> tuple[str, Counter[str], bool] | None:
     """(digest of all generated inputs, failing inputs with their errors); None if they could not be listed."""
     if not record or not record.get("supported") or not record.get("passed") or not record.get("inputs"):
         return None
     inputs = [normalize(item, tree) for item in record["inputs"]]
     failures = Counter(normalize(f"{shown} -> {error}", tree) for shown, error in record["failures"])
-    return hashlib.sha256("\n".join(inputs).encode()).hexdigest()[:16], failures
+    shortened = any(_shortened(re.sub(r"\.\.\. [0-9a-f]{12}$", "", error)) for _, error in record["failures"])  # not by the probe
+    return hashlib.sha256("\n".join(inputs).encode()).hexdigest()[:16], failures, shortened
 
 
 def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[str],
@@ -465,12 +467,23 @@ def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[st
         elif mine[0] != old[0]:
             verdicts[node] = (UNCERTAIN, "the same first counterexample on the base, but the test generated different "
                                          "inputs there, so the runs are not comparable")
+        elif mine[2]:
+            verdicts[node] = (UNCERTAIN, "fails for the same inputs on the base, but a message is shortened, so a further "
+                                         "difference would not show")
     return verdicts
 
 
 UNSTABLE = "unstable on the base"
 _SHORTENED = re.compile(  # unittest where a class sets maxDiff, exception groups, reprlib, numpy, older pytest versions
-    r"\[\d+ chars\]|\bDiff is \d+ characters long|\band \d+ more exceptions?\b|^E\b[^\n]*?(?:\.\.\.|\bUse -v+ to get )", re.MULTILINE)
+    r"\[\d+ chars\]|\bDiff is \d+ characters long|\band \d+ more exceptions?\b"
+    r"|^(?:E\b|[ \t]*[|+])[^\n]*?(?:\.\.\.|\u2026|\bUse -v+ to get )", re.MULTILINE)
+
+
+def _shortened(evidence: str) -> bool:
+    """Whether a report says that it left something out. In source lines `...` is ordinary Python, so they do not count;
+    a report without marked lines (`pytest.fail(..., pytrace=False)`) is read whole."""
+    return bool(_SHORTENED.search(evidence)
+                or (not re.search(r"^E\b", evidence, re.MULTILINE) and re.search(r"\.\.\.|\u2026", evidence)))
 
 
 def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
@@ -503,7 +516,7 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return UNCERTAIN, f"{UNSTABLE}: alone and together with the other tests it gave different results"
     if (first.status, first.digest) != (now.status, now.digest):
         return CHANGED, "also fails on the base, but with a different failure"
-    if _SHORTENED.search(now.evidence):
+    if _shortened(now.evidence):
         return UNCERTAIN, "fails on the base too, but the message is shortened, so a further difference would not show"
     return INHERITED, "the same failure exists on the base (reproduced alone and with the other tests)"
 

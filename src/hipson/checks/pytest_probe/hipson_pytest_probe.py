@@ -23,6 +23,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -116,8 +117,26 @@ def _foreign() -> str:
 # ---------------------------------------------------------------------------- all failing inputs of property tests
 
 def _cut(text: str) -> str:
-    """Long values are cut, but two that differ only behind the cut must stay different."""
-    return text if len(text) <= LIMIT else f"{text[:LIMIT]}... {hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]}"
+    """Long values are cut, but two that differ only behind the cut must stay different.
+
+    What differs between two runs of the same code (parsers.normalize) must go before that: a hash cannot be cleaned.
+    """
+    if len(text) <= LIMIT:
+        return text
+    for root in sorted({TREE, os.path.realpath(TREE)}, key=len, reverse=True) if TREE else ():
+        text = text.replace(root.rstrip("/\\") + os.sep, "").replace(root, ".")
+    text = re.sub(r"\bat 0x[0-9a-fA-F]+\b", "at 0x..", text)
+    if "pytest-of-" in text:
+        text = re.sub(r"(?<![^\s'\"])[^\s'\"]*[/\\]pytest-of-[^/\\\s]+[/\\]+pytest-\d+", "<tmp>", text)
+    return f"{text[:LIMIT]}... {hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()[:12]}"
+
+
+def _say(exc: BaseException) -> str:
+    """Type, message and notes, also of every exception inside a group: its own message only counts them."""
+    inner = getattr(exc, "exceptions", ())
+    return "\n".join([f"{type(exc).__name__}: {exc}", *map(str, getattr(exc, "__notes__", ())),
+                      *(_say(one) for one in (inner if isinstance(inner, (list, tuple)) else ())
+                        if isinstance(one, BaseException))])
 
 
 def _wrap(inner: Any) -> Any:
@@ -135,7 +154,7 @@ def _wrap(inner: Any) -> Any:
         except HypothesisException:  # assume(), health checks and the like steer the generation
             raise
         except failures as exc:
-            record["failures"].append([shown, _cut(f"{type(exc).__name__}: {exc}")])
+            record["failures"].append([shown, _cut(_say(exc))])
             return None
 
     return wrapper
