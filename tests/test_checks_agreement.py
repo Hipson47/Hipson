@@ -12,7 +12,7 @@ from contextlib import redirect_stdout
 from unittest import SkipTest
 from unittest.mock import patch
 
-from hipson.checks import cli, mcp_dev
+from hipson.checks import cli, gitutil, mcp_dev
 from tests.support import each
 from tests.test_checks_baseline import (
     FILES,
@@ -36,13 +36,36 @@ CASES = {
 }
 
 
-def _cli(project, *flags):
+def _cli(project, *flags, command=("check", "--mode", "fast")):
     parser = cli.argparse.ArgumentParser()
     cli.register(parser.add_subparsers(dest="command", required=True))
-    args = parser.parse_args(["check", "--project", str(project), "--mode", "fast", *flags])
+    args = parser.parse_args([*command, "--project", str(project), *flags])
     with redirect_stdout(io.StringIO()) as out:
         code = args.func(args)
     return code, out.getvalue()
+
+
+def test_a_change_that_git_cannot_read_is_not_an_unchanged_tree(tmp_path):
+    project = _repo(tmp_path, FILES)
+    _hook(project, "session-start")
+    _edit(project, "shop/stock.py", "code.upper()", "code.lower()")
+    (project / ".git/index").write_bytes(b"damaged")
+    said = "git could not read the change: "
+    for command in (("check",), ("check", "--baseline"), ("guard",), ("prove",), ("prove", "--gaps"), ("code", "impact")):
+        code, text = _cli(project, command=command)
+        assert code == 3 and text.startswith(f"UNAVAILABLE: {said}"), (command, code, text)
+        code, text = _cli(project, "--json", command=command)
+        assert code == 3 and json.loads(text)["status"] == "unavailable", (command, code, text)
+    for tool in ("check.run", "check.guard", "check.prove", "code.impact"):
+        answer = mcp_dev.handle("tools/call", {"name": tool, "arguments": {}}, project)
+        assert answer["isError"] and said in answer["content"][0]["text"], (tool, answer)
+    for policy in ("strict", "baseline"):
+        answer = _hook(project, "stop", policy=policy)
+        assert "decision" not in answer and "hook error" in answer["systemMessage"] and said in answer["systemMessage"], answer
+    outside = tmp_path / "no-repository"
+    outside.mkdir()
+    with patch.object(gitutil, "git_dir", return_value=None), patch.object(gitutil, "git_root", return_value=None):
+        assert _cli(outside)[0] == 0  # nothing to compare with is not an error
 
 
 @each(*CASES)

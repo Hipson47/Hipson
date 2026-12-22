@@ -14,6 +14,10 @@ from pathlib import Path
 TIMEOUT = 60
 
 
+class GitError(RuntimeError):
+    """Git failed inside a repository, so the change is unknown."""
+
+
 def run_git(project: Path, *args: str, check: bool = False, timeout: int = TIMEOUT) -> subprocess.CompletedProcess[bytes]:
     completed = subprocess.run(["git", "-C", str(project), *args], capture_output=True, timeout=timeout)
     if check and completed.returncode != 0:
@@ -73,24 +77,24 @@ def _filter_overrides(project: Path) -> list[str]:
     return overrides
 
 
+def _output(project: Path, *args: str, errors: str = "surrogateescape") -> str:
+    """What git says about the change. If git fails inside a repository, that must not look like "nothing changed"."""
+    completed = run_git(project, *args)
+    if completed.returncode != 0 and git_dir(project) is not None:
+        said = completed.stderr.decode("utf-8", "replace").strip()
+        raise GitError(f"git could not read the change: {said[:300] or f'exit code {completed.returncode}'}")
+    return completed.stdout.decode("utf-8", errors)
+
+
 def untracked(project: Path) -> list[str]:
-    completed = run_git(project, "ls-files", "-z", "--others", "--exclude-standard")
-    if completed.returncode != 0:
-        return []
-    return [name for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
+    return [name for name in _output(project, "ls-files", "-z", "--others", "--exclude-standard").split("\0") if name]
 
 
 def changed_files(project: Path, base: str = "HEAD") -> list[str]:
     """Paths changed in the working tree relative to `base` (staged, unstaged, deleted) plus untracked files."""
-    names: list[str] = []
-    if resolve_ref(project, base):
-        completed = run_git(project, *_filter_overrides(project), "diff", "--no-ext-diff", "--no-textconv",
-                            "--name-only", "-z", base, "--")
-        if completed.returncode == 0:
-            names = [name for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
-    else:
-        completed = run_git(project, "ls-files", "-z")
-        names = [name for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
+    listed = _output(project, *_filter_overrides(project), "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
+                     base, "--") if resolve_ref(project, base) else _output(project, "ls-files", "-z")
+    names = [name for name in listed.split("\0") if name]
     for name in untracked(project):
         if name not in names:
             names.append(name)
@@ -101,9 +105,8 @@ def diff_text(project: Path, base: str = "HEAD", *, context: int = 0) -> str:
     """Unified diff of the working tree against `base`, plus untracked files rendered as additions."""
     parts: list[str] = []
     if resolve_ref(project, base):
-        completed = run_git(project, *_filter_overrides(project), "-c", "core.quotepath=off", "diff",
-                            "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", f"-U{context}", base, "--")
-        parts.append(completed.stdout.decode("utf-8", "replace"))
+        parts.append(_output(project, *_filter_overrides(project), "-c", "core.quotepath=off", "diff", "--no-ext-diff",
+                             "--no-textconv", "--no-color", "--no-renames", f"-U{context}", base, "--", errors="replace"))
     for name in untracked(project):
         path = project / name
         try:

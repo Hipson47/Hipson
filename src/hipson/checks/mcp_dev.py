@@ -131,7 +131,12 @@ def handle(method: str, params: Any, project: Path) -> dict[str, Any] | None:
     if method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("arguments", {}), dict):
             raise ValueError("tools/call params must be an object with object arguments")
-        return call(str(params.get("name", "")), params.get("arguments") or {}, project)
+        from hipson.checks import gitutil
+
+        try:
+            return call(str(params.get("name", "")), params.get("arguments") or {}, project)
+        except gitutil.GitError as exc:
+            return {"content": [{"type": "text", "text": f"unavailable: {exc}"}], "isError": True}
     if method in ("resources/list",):
         return {"resources": []}
     return None

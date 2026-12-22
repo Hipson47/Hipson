@@ -7,8 +7,10 @@ Exit codes: 0 passed (or nothing applicable), 1 failed, 3 inconclusive (a check 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import sys
+from collections.abc import Callable
 from io import TextIOWrapper
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,19 @@ def _emit(data: Any, as_json: bool, text: str) -> None:
         print(json.dumps(data, indent=2, ensure_ascii=False, default=str))
     else:
         print(text)
+
+
+def _reads_the_change(command: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """A change that git cannot read is "unavailable", never "nothing changed" and not a failed check either."""
+    @functools.wraps(command)
+    def run(args: argparse.Namespace) -> int:
+        try:
+            return command(args)
+        except gitutil.GitError as exc:
+            _emit({"status": "unavailable", "error": str(exc)}, args.json, f"UNAVAILABLE: {exc}")
+            return EXIT["unavailable"]
+
+    return run
 
 
 def build_check_plan(project: Path, mode: str, base: str, only: list[str] | None = None,
@@ -63,6 +78,7 @@ def command_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+@_reads_the_change
 def command_check(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     plan, _ = build_check_plan(project, args.mode, args.base, args.only, args.all)
@@ -94,6 +110,7 @@ def command_check(args: argparse.Namespace) -> int:
     return EXIT.get(report["status"], 3)
 
 
+@_reads_the_change
 def command_guard(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     report = integrity.analyze(project, args.base)
@@ -104,6 +121,7 @@ def command_guard(args: argparse.Namespace) -> int:
     return EXIT.get(result.status.value, 3)
 
 
+@_reads_the_change
 def command_prove(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     if args.gaps:
@@ -126,6 +144,7 @@ def command_prove(args: argparse.Namespace) -> int:
     return EXIT.get(report["status"], 3)
 
 
+@_reads_the_change
 def command_code(args: argparse.Namespace) -> int:
     project = project_root(args.project)
     try:
