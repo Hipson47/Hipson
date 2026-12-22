@@ -41,7 +41,8 @@ for _name, _ours in (("PYTEST_PLUGINS", NAME), ("PYTEST_ADDOPTS", ALL_TESTS)):  
     if _rest:
         os.environ[_name] = _rest
 
-if MEMORY:  # code without the line that ends a loop can also fill the memory of the machine (enforced on Linux)
+# Code without the line that ends a loop can also fill the memory of the machine. The limit is enforced on Linux.
+if MEMORY and sys.platform != "win32":
     try:
         import resource
 
