@@ -165,6 +165,10 @@ def test_a_shared_contract_selects_the_checks_of_every_component_that_uses_it(tm
 def test_a_contract_is_recognised_by_its_directory_too(tmp_path):
     paths = ["openapi/v1.yaml", "specs/public-openapi.yaml", "api/Swagger/v2.json", "api/thing.openapi.yml"]
     project = _repo(tmp_path, {**MIXED, **{path: MIXED["openapi.json"] for path in paths}})
+    others = {"openapi-client/package.json": '{"name": "client", "version": "1"}', "openapitools.json": '{"version": "1"}'}
+    for path, text in others.items():  # no API documents
+        (project / path).parent.mkdir(exist_ok=True)
+        (project / path).write_text(text, encoding="utf-8")
     for path in paths:
         _edit(project, path, '"version": "1"', '"version": "2"')
     plan, _profile = cli.build_check_plan(project, "fast", "HEAD")

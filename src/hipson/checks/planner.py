@@ -12,6 +12,7 @@ replace built-in commands, and nothing is selected that the project does not alr
 
 from __future__ import annotations
 
+import re
 import shlex
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -59,9 +60,14 @@ def _owned(changed: list[str], component: Component, components: list[Component]
     return owned
 
 
-def _is_contract(path: str) -> bool:
-    """An API document by its name or by its directory (openapi/v1.yaml)."""
-    return path.lower().endswith((".json", ".yaml", ".yml")) and ("openapi" in path.lower() or "swagger" in path.lower())
+_API_DOCUMENT = re.compile(r"""["'](?:openapi|swagger)["']\s*:\s*["']?\d|^\ufeff?(?:openapi|swagger)\s*:\s*["']?\d""", re.MULTILINE)
+
+
+def _is_contract(project: Path, base: str, path: str) -> bool:
+    """An API document, now or at the base. Names and directories alone also fit generator settings and client packages."""
+    if not path.lower().endswith((".json", ".yaml", ".yml")) or not re.search("openapi|swagger", path, re.IGNORECASE):
+        return False
+    return any(text and _API_DOCUMENT.search(text) for text in (gitutil.read_text(project, path), gitutil.show(project, base, path)))
 
 
 def _contract_users(project: Path, contracts: list[str]) -> list[str]:
@@ -125,7 +131,7 @@ def build_plan(profile: Profile, *, mode: str = "fast", base: str = "HEAD", chan
             id="integrity.guard", kind="integrity", tier=0, component=".", internal="integrity",
             reason="every change is screened for weakened tests, assertions, type checks and specifications",
         ))
-    contracts = [path for path in changed if _is_contract(path)]
+    contracts = [path for path in changed if _is_contract(project, base, path)]
     users = _contract_users(project, contracts)
     plan.checks.extend(CheckSpec(
         id=f"api.openapi-diff:{path}", kind="contract", tier=1, component=".", cwd=str(project), internal="openapi-diff",
@@ -166,7 +172,8 @@ def _python_checks(project: Path, component: Component, owned: list[str], mode: 
     cwd = str(base)
     py = toolchain.python_for(base, project)
     owned_py = [path for path in owned if path.endswith(PY_SUFFIXES) and (project / path).is_file()]
-    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES or _is_contract(path) for path in owned)
+    contracts = {check.scope[0] for check in plan.checks if check.id.startswith("api.openapi-diff:")}
+    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES or path in contracts for path in owned)
     specs: list[CheckSpec] = []
     modules = ("pytest", "ruff", "mypy", "pyright", "hypothesis", "schemathesis")
     available = toolchain.python_modules(tuple(py), modules, cwd) if py else {}
@@ -321,7 +328,8 @@ def _node_checks(project: Path, component: Component, owned: list[str], mode: st
     deps = set(tools.get("deps", []))
     pm = toolchain.find_executable(manager)
     owned_js = [path for path in owned if path.endswith(JS_SUFFIXES) and (project / path).is_file()]
-    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES or _is_contract(path) for path in owned)
+    contracts = {check.scope[0] for check in plan.checks if check.id.startswith("api.openapi-diff:")}
+    config_changed = any(PurePosixPath(path).name in CONFIG_NAMES or path in contracts for path in owned)
     specs: list[CheckSpec] = []
     missing_modules = not tools.get("node_modules")
 

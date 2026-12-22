@@ -236,6 +236,19 @@ def test_a_new_failure_with_an_unusual_name_is_not_hidden_behind_an_old_one(tmp_
 
 
 @_project_python
+def test_a_second_wrong_value_in_a_long_unittest_message_is_not_hidden(tmp_path):
+    page = "def page():\n    return 'old title' + ' ' + 'x' * 1500 + ' total: 555 ' + 'y' * 1500\n"
+    test = "import unittest\nfrom shop.page import page\n\n\nclass TestPage(unittest.TestCase):\n{}    def test_page(self):\n" \
+           "        self.assertEqual(page(), 'title' + ' ' + 'x' * 1500 + ' total: 100 ' + 'y' * 1500)\n"
+    for name, setting in (("plain", ""), ("limited", "    maxDiff = 80\n\n")):
+        (tmp_path / name).mkdir()
+        project = _repo(tmp_path / name, {**FILES, "tests/test_stock.py": "\n", "tests/test_pricing.py": "\n",
+                                          "shop/page.py": page, "tests/test_page.py": test.format(setting)})
+        answer = _first_stop(project, lambda project=project: _edit(project, "shop/page.py", "555", "999"))
+        assert answer.get("decision") == "block", (name, answer)
+
+
+@_project_python
 def test_a_failed_session_hook_is_seen_above_a_long_output_at_exit(tmp_path):
     conftest = "import atexit\nimport shop.pricing\n\natexit.register(lambda: print('bye\\n' * 100))\n\n\n" \
                "def pytest_sessionfinish(session):\n    if shop.pricing.total(2, 5) != 10:\n        session.exitstatus = 1\n"

@@ -586,9 +586,8 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
                 item.detail = "only a time limit or an unstable test failed without it"
             elif regression.interface_only(run):
                 item.verdict, item.detail = "dependent", "the rest of the change needs it, so it cannot be judged alone"
-            elif ("MemoryError" in run.output or not run.failed) and copies.run(
-                    component, used, None, max(1.0, deadline - time.monotonic())).code != 0:
-                item.detail = "its tests do not pass in an unchanged copy with the memory a trial gets"
+            elif not run.failed and copies.run(component, used, None, max(1.0, deadline - time.monotonic())).code != 0:
+                item.detail = "its tests do not pass in an unchanged copy either"  # a crash names no test
             else:
                 root = copies.scratch / "0" / "tree" / component.root
                 node = next((name for name in run.failed if regression.is_node(name, root)), used[0])
@@ -601,7 +600,10 @@ def _run_jobs(project: Path, jobs: list[tuple[Piece, Component, list[str]]], dea
             if not noticed:
                 continue
             nodes = sorted({node for _, node in noticed})
-            control = copies.run(components[root], nodes, None, max(5.0, deadline - time.monotonic()), first_failure=False)
+            for chosen in (sorted({node.split("::", 1)[0] for node in nodes}), nodes):  # whole files like the trials did
+                control = copies.run(components[root], chosen, None, max(5.0, deadline - time.monotonic()), first_failure=False)
+                if not control.timed_out:
+                    break
             if control.code == 0:
                 continue
             for item, node in noticed:

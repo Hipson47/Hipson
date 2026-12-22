@@ -17,11 +17,13 @@ HIPSON_PROBE_OUT names the JSON file to write. HIPSON_PROBE_MEMORY limits the da
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import json
 import os
 import sys
+import unittest
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,10 @@ if MEMORY:  # code without the line that ends a loop can also fill the memory of
         resource.setrlimit(resource.RLIMIT_DATA, (_most, _hard))
     except (ImportError, OSError, ValueError):
         pass
+
+unittest.TestCase.maxDiff = None  # like verbosity_assertions: two failures that differ must not print the same text
+with contextlib.suppress(AttributeError):
+    unittest.util._MAX_LENGTH = sys.maxsize  # type: ignore[attr-defined]
 
 _tests: dict[str, dict[str, Any]] = {}
 _current: list[str] = [""]

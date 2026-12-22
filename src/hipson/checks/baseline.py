@@ -469,6 +469,7 @@ def _compare_examples(spec: CheckSpec, project: Path, tree: Path, nodes: list[st
 
 
 UNSTABLE = "unstable on the base"
+_SHORTENED = re.compile(r"\[\d+ chars\]|\[truncated\]\.\.\.|\bDiff is \d+ characters long")  # unittest, where a class sets maxDiff
 
 
 def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
@@ -501,6 +502,8 @@ def _judge(now: Outcome | None, before: list[Outcome]) -> tuple[str, str]:
         return UNCERTAIN, f"{UNSTABLE}: alone and together with the other tests it gave different results"
     if (first.status, first.digest) != (now.status, now.digest):
         return CHANGED, "also fails on the base, but with a different failure"
+    if _SHORTENED.search(now.evidence):
+        return UNCERTAIN, "fails on the base too, but the message is shortened, so a further difference would not show"
     return INHERITED, "the same failure exists on the base (reproduced alone and with the other tests)"
 
 
